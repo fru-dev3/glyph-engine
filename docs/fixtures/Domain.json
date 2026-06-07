@@ -1,0 +1,19 @@
+{
+  "name": "wealth",
+  "path": "/home/example/projects/fd-apps/fd-apps-prevail-life/vault-demo/wealth",
+  "hasState": true,
+  "openLoopCount": 3,
+  "stateMtime": 1749220200000,
+  "skills": [
+    {
+      "id": "wealth-op-weekly-pulse",
+      "title": "Weekly Wealth Pulse",
+      "path": "/home/example/projects/fd-apps/fd-apps-prevail-life/vault-demo/wealth/skills/wealth-op-weekly-pulse/SKILL.md"
+    },
+    {
+      "id": "connect-financial-institution",
+      "title": "Connect Financial Institution",
+      "path": "/home/example/projects/fd-apps/fd-apps-prevail-life/vault-demo/wealth/skills/connect-financial-institution/SKILL.md"
+    }
+  ]
+}
