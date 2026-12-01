@@ -55,7 +55,7 @@ We aim to acknowledge reports within 48 hours and ship a fix within two weeks fo
 - Off by default. When `webAccess=allow` is set, the operating manual notes it explicitly so the user knows AI tools can hit URLs. When off, the manual explicitly forbids `WebSearch` / `WebFetch` / `fetch()` / `curl` and any other outbound HTTP.
 
 ### MCP server
-- `prevail mcp` requires an auth token (auto-generated in `~/.prevail/mcp.json` on first run). Requests without `Authorization: prevail-<token>` are refused.
+- `prevail mcp` over stdio (the default) trusts its parent process: a local MCP client that launched it can call every tool without a token, because stdio clients cannot attach one. Started with `--network` (or `--require-token`), it requires the auth token (auto-generated in `~/.prevail/mcp.json` on first run) as `prevail-<token>` in `_meta.authorization` on every request after `initialize`, and refuses requests without it. Use `--network` whenever anything other than a local client can reach the server.
 - On macOS/Linux the server additionally verifies the parent process is a TTY or a known IDE binary before serving. Refuses to run from cron / detached daemons unless `--unsafe-detach` is passed.
 
 ### Telegram bridge
