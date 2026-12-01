@@ -141,6 +141,116 @@ prevail daemon --telegram              # poll Telegram + tick briefings
 
 Now `/council`, `/domain wealth`, `/framework bluf`, from anywhere.
 
+## Use Glyph Bot as an MCP server
+
+The engine behind Glyph Bot (formerly Glyph Studio) is also an MCP server. It speaks JSON-RPC over stdio and announces itself as `glyph-bot`, so any MCP client (Claude Code, Claude Desktop, Codex, Cursor, Gemini CLI) can read your vault, ask the council and file tasks and decisions. It runs on your machine against a folder of markdown; nothing is hosted.
+
+**Install.** Either install the engine with the [curl line above](#install) (macOS and Linux; it puts the `prevail` binary in `~/.local/bin`), or install the desktop app from [glyph.fru.dev/bot](https://glyph.fru.dev/bot), which bundles it. Run `prevail` once to pick a vault, or try it on the synthetic demo vault first.
+
+**Register it in one step** (writes each client's own config, leaves other servers alone; it registers under the name `prevail`):
+
+```bash
+prevail mcp install                  # every client found on this machine
+prevail mcp install --client cursor  # or one: claude, codex, gemini, antigravity, cursor
+prevail mcp status
+prevail mcp uninstall
+```
+
+**Or add it by hand.** Claude Code:
+
+```bash
+claude mcp add glyph-bot -s user -- prevail mcp --unsafe-detach
+```
+
+Claude Desktop (`claude_desktop_config.json`), Cursor (`~/.cursor/mcp.json`), Gemini CLI:
+
+```json
+{
+  "mcpServers": {
+    "glyph-bot": {
+      "command": "prevail",
+      "args": ["mcp", "--unsafe-detach"]
+    }
+  }
+}
+```
+
+Codex (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.glyph-bot]
+command = "prevail"
+args = ["mcp", "--unsafe-detach"]
+```
+
+If the client can't find `prevail` on its `PATH`, give the full path from `which prevail`.
+
+**Options.** With no flag the server uses the vault you picked on first run, or the bundled demo vault if there is none. `--vault ~/my-vault` points it at another folder. By default it refuses to start unless its parent is a terminal or a known MCP host; `--unsafe-detach` skips that check (the installer adds it so hosts that test the server on add are not refused). `--network` requires the auth token from `~/.prevail/mcp.json` on every request after `initialize`, sent as `prevail-<token>` in `_meta.authorization`. Setting `PREVAIL_DOMAIN=<domain>` limits a session to one domain's tools.
+
+**Tools.**
+
+| Tool | What it does |
+|---|---|
+| `council` | Ask Claude, Codex, Antigravity and Ollama in parallel; returns one verdict and where they disagreed |
+| `chat` | One turn against a single engine; cheaper than the council |
+| `list_domains` | Life domains in the vault, with open loops and last change |
+| `read_state` | A domain's `state.md` |
+| `read_log` | Today's log for a domain |
+| `read_intents` | What you asked in a domain, newest first |
+| `read_decisions` | A domain's past decisions and council verdicts |
+| `log_decision` | Record a decision and its rationale |
+| `open_decisions` | Open decisions across domains, with calibration |
+| `read_memory` | Durable per-domain memory, or vault-wide lessons |
+| `list_tasks` | A domain's tasks with status, due date and priority |
+| `add_task` | Add a task to a domain |
+| `update_task` | Change a task's status |
+| `tell` | File a note, promise, task, goal or number into the right domain |
+| `what_am_i_forgetting` | Every open loop across the vault |
+| `read_today` | Up to three things that matter today |
+| `weekly_review` | This week's review card |
+| `log_checkin` | Record the weekly 1 to 5 calm check-in |
+| `read_compass` | Your purpose, values, goals and non-negotiables |
+| `check_alignment` | Check a plan against the Compass |
+| `read_metrics` | Metrics computed from what you already do |
+| `metric_series` | One metric over time |
+| `read_time` | Calendar hours against your values |
+| `read_recommendations` | One ranked "what to do next" list |
+| `read_surface` | Suggested next actions for a domain |
+| `entities_search` | Search people, places, products and things |
+| `entity_context` | Everything the vault knows about one entity |
+| `list_projects` | Projects distilled from your prompt history |
+| `read_project` | A project's replay brief |
+| `project_restart` | A project's brief as a handoff prompt for a newer model |
+| `intent_findings` | Findings from your own prompts |
+| `list_missions` | Time-bound projects with status and milestones |
+| `read_mission` | One project in full |
+| `mission_context` | The context a chat turn in a project carries |
+| `mission_log` | Add one dated line to a project's log |
+| `create_mission` | Ask to start a project (waits for your approval) |
+| `set_mission_status` | Ask to pause, resume, archive or reopen a project (waits for approval) |
+| `complete_mission` | Ask to close a project out (waits for approval) |
+| `search_meetings` | Search Glyph Jot meeting recordings |
+| `get_meeting_transcript` | One meeting's transcript |
+| `get_meeting_summary` | One meeting's summary, decisions and action items |
+| `list_meeting_actions` | Open action items from meetings |
+| `list_specialists` | The specialist roster and what each may do |
+| `hand_off` | Hand a job to the chief of staff |
+| `list_jobs` | Staffed jobs and playbook runs |
+| `list_loops` | A domain's scheduled playbooks |
+| `run_loop` | Run one scheduled playbook now |
+| `approve_loop_action` | Run a queued action you approved |
+| `list_playbooks` | Multi-step routines available |
+| `run_playbook` | Run a playbook through the safety gate |
+| `list_apps` | Connected apps and the domains they feed |
+| `sync_app` | Pull fresh data from one connected app |
+| `connect_app` | Research and scaffold a connection to a new app |
+| `list_knowledge_sources` | Trusted knowledge sources |
+| `read_knowledge_source` | Read one knowledge source, read-only |
+| `query_knowledge_database` | One read-only `SELECT` on a database source |
+| `vault_status` | Lock, local-only mode and domain count |
+
+The tools read and write the vault folder with your own file permissions, and `council` and `chat` run the AI CLIs you have installed. Read [SECURITY.md](./SECURITY.md) before exposing the server to anything but your own machine.
+
 ## Connectors
 
 Every app declares how it authenticates: `api`, `oauth`, `browser`, `mcp`, or `manual`. Click a connector in the sidebar to see live auth status, what's missing, and **Test Connection**. The OAuth runner handles PKCE + loopback callback + token refresh:
