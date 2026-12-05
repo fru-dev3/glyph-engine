@@ -288,6 +288,28 @@ prevail agent-run --domain wealth --goal "summarize my open tasks" --cli hermes 
 
 Inside the TUI: `↑ ↓` between domains, `s` swap to apps, `e` edit the active markdown tab, `q` quit. `/help` lists every slash command.
 
+## Loops that run when something changes
+
+A loop in a space's `_loops.json` normally runs on its cadence. Give it a `watch` block and it runs only when the thing it watches changes:
+
+```json
+{ "id": "new-invoices", "watch": { "kind": "files", "target": "inbox", "every_minutes": 15 } }
+```
+
+| kind | target | fingerprint |
+|---|---|---|
+| `files` | a file or folder, relative to the space | every file's path, modified time and size |
+| `command` | a shell line, run in the space | its output |
+| `http` | a URL, fetched with GET | the response body |
+| `tool` | a read-only tool's name, with `server` (MCP URL) and fixed `args` | the tool's answer |
+
+- Every `every_minutes` (default 15, minimum 5) the engine takes a sha256 fingerprint, with no AI model involved. The loops daemon checks on each wake, so a check is never more often than the daemon's interval.
+- The first observation only records the fingerprint. The loop runs when a later one differs.
+- `track: ["status", "data.version"]` compares only those JSON fields (http, command, tool), so a timestamp in the answer does not count as a change.
+- A watch only reads: a `tool` that is not classified as a read (send, write, money) is refused.
+- An error (missing file, failing command, HTTP error) never runs the loop. It is recorded and the next check waits twice as long, up to a day.
+- The fingerprint, last check, next check and last error live in the engine-managed `_loops_runtime.json`.
+
 ## Platform
 
 Glyph Engine is bun-only. Currently builds for:

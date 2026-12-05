@@ -10,8 +10,9 @@
 // Mirrors daemon-learn.ts: same config/lifecycle shape, same model bridge
 // (runChatTurn), same encryption-aware vault I/O (vread/vwrite). Idempotent and
 // best-effort: a failing loop records its error and never blocks the others.
-import { syncedAppsContext } from "./apps-mirror.ts";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { classifyTool, syncedAppsContext } from "./apps-mirror.ts";
+import { callMcpTool } from "./trusted-sources.ts";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { v4ContentPath } from "./vault-layout-v4.ts";
 import { join, basename, resolve } from "node:path";
 import { buildRoot, runtimePath } from "./path-safety.ts";
@@ -21,6 +22,7 @@ import { vreadFile, vwriteFile } from "./vault-session.ts";
 import { runChatTurn, detectClis, type ToolEvent } from "./cli-bridge.ts";
 import { stepLabel, stepDetail } from "./tool-labels.ts";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 
 // Whether the 1Password CLI ("op") is available - cached per process. When it
 // is, agentic runs are TOLD about it: the capability was always reachable via
@@ -114,6 +116,21 @@ export interface Loop {
   // ("admin", "commitment", "mission"...; "kind:words" also needs the words in
   // the item). An event loop never runs on its cadence.
   on?: string;
+  // "When something changes": every N minutes take a fingerprint of a watched
+  // thing (no model involved) and run the loop only when it differs. A watch
+  // loop never runs on its cadence. See checkWatch below.
+  watch?: LoopWatch;
+}
+
+export interface LoopWatch {
+  kind: "files" | "command" | "http" | "tool";
+  // files: a file or folder (relative to the space); command: a shell line run in
+  // the space; http: a URL fetched with GET; tool: a read-only tool's name.
+  target: string;
+  every_minutes?: number; // default 15, minimum 5
+  track?: string[];       // JSON fields (dot paths) to compare; the rest is ignored
+  server?: string;        // tool: the MCP server URL that serves it
+  args?: Record<string, unknown>; // tool: its fixed arguments
 }
 
 interface LoopsDoc {
@@ -132,8 +149,8 @@ const CADENCE_MS: Record<LoopCadence, number> = {
 // A loop is due when it's enabled, active, and its cadence interval has elapsed
 // since the last run (continuous loops are always due).
 /** When a loop (or a scheduled playbook) next runs on its clock; null when off, done or waiting for an event. */
-export function nextRun(loop: Pick<Loop, "enabled" | "status" | "on" | "cadence" | "lastRunTs">, now = Date.now()): number | null {
-  if (!loop.enabled || loop.status !== "active" || loop.on) return null;
+export function nextRun(loop: Pick<Loop, "enabled" | "status" | "on" | "cadence" | "lastRunTs" | "watch">, now = Date.now()): number | null {
+  if (!loop.enabled || loop.status !== "active" || loop.on || loop.watch) return null;
   if (loop.cadence === "continuous" || !loop.lastRunTs) return now;
   const ms = CADENCE_MS[loop.cadence];
   return ms ? loop.lastRunTs + ms : null;
@@ -141,7 +158,7 @@ export function nextRun(loop: Pick<Loop, "enabled" | "status" | "on" | "cadence"
 
 function isDue(loop: Loop, now: number): boolean {
   if (!loop.enabled || loop.status !== "active") return false;
-  if (loop.on) return false; // event loops wait for their event
+  if (loop.on || loop.watch) return false; // event and watch loops wait for their event
   if (!CADENCE_MS[loop.cadence] && loop.cadence !== "continuous") return false;
   if (!loop.lastRunTs) return true;
   return now - loop.lastRunTs >= CADENCE_MS[loop.cadence];
@@ -352,7 +369,8 @@ const MAX_HISTORY = 6;
 
 interface LoopAction { text: string; task: boolean; needsApproval: boolean; due?: string; priority?: string; did?: boolean }
 interface LoopRun { ts: number; actions: string[]; note: string; done: boolean; tasksCreated: string[] }
-interface LoopRtEntry { history: LoopRun[]; pending: { text: string; ts: number }[] }
+interface WatchState { fp?: string; lastCheck: number; nextCheck: number; changedTs?: number; error?: string; failures?: number }
+interface LoopRtEntry { history: LoopRun[]; pending: { text: string; ts: number }[]; watch?: WatchState }
 interface LoopRuntime { schema: 1; loops: Record<string, LoopRtEntry> }
 
 function runtimeFile(domainDir: string): string { return join(domainDir, "_loops_runtime.json"); }
@@ -368,6 +386,97 @@ function readRuntime(domainDir: string): LoopRuntime {
 }
 function writeRuntime(domainDir: string, rt: LoopRuntime): void {
   try { vwriteFile(runtimeFile(domainDir), JSON.stringify(rt, null, 2)); } catch { /* best effort */ }
+}
+
+// ── Watches: run a loop when something changes ───────────────────────────────
+// A fingerprint is a sha256 of what was observed. The first observation only
+// records it; a later different one fires the loop. An error never fires: it is
+// recorded and the next check backs off (doubling, up to a day).
+const WATCH_MIN = 5, WATCH_DEFAULT = 15, WATCH_MAX_BACKOFF_MS = 86_400_000;
+const WATCH_TIMEOUT_MS = 30_000;
+const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+
+export function watchEveryMs(w: LoopWatch): number {
+  const n = Number(w.every_minutes ?? WATCH_DEFAULT);
+  return Math.max(WATCH_MIN, Number.isFinite(n) ? n : WATCH_DEFAULT) * 60_000;
+}
+
+function pick(obj: unknown, path: string): unknown {
+  let cur: unknown = obj;
+  for (const k of path.split(".")) cur = cur && typeof cur === "object" ? (cur as Record<string, unknown>)[k] : undefined;
+  return cur;
+}
+
+// With `track`, only the listed JSON fields count; otherwise the whole text does.
+function tracked(text: string, track?: string[]): string {
+  if (!track?.length) return text;
+  let doc: unknown;
+  try { doc = JSON.parse(text); } catch { throw new Error("track needs a JSON answer"); }
+  return JSON.stringify(track.map((f) => [f, pick(doc, f) ?? null]));
+}
+
+function listFiles(path: string, rel = ""): string[] {
+  const st = statSync(path);
+  if (!st.isDirectory()) return [`${rel || basename(path)}\t${st.mtimeMs}\t${st.size}`];
+  return readdirSync(path).sort().flatMap((n) => listFiles(join(path, n), rel ? `${rel}/${n}` : n));
+}
+
+export interface WatchDeps { fetch?: typeof fetch; callTool?: (url: string, tool: string, args: Record<string, unknown>) => Promise<string> }
+
+/** The fingerprint of a watched thing, or a throw when it cannot be read (or a tool is not a read). */
+export async function watchFingerprint(w: LoopWatch, cwd: string, deps: WatchDeps = {}): Promise<string> {
+  const target = String(w.target ?? "").trim();
+  if (!target) throw new Error("watch has no target");
+  switch (w.kind) {
+    case "files": {
+      const p = resolve(cwd, target);
+      if (!existsSync(p)) throw new Error(`no such file or folder: ${target}`);
+      return sha256(listFiles(p).join("\n"));
+    }
+    case "command": {
+      const r = spawnSync("/bin/sh", ["-c", target], { cwd, encoding: "utf8", timeout: WATCH_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024 });
+      if (r.error) throw r.error;
+      if (r.status !== 0) throw new Error(`command exited ${r.status}: ${(r.stderr || "").trim().slice(0, 160)}`);
+      return sha256(tracked(r.stdout, w.track));
+    }
+    case "http": {
+      const res = await (deps.fetch ?? fetch)(target, { method: "GET", signal: AbortSignal.timeout(WATCH_TIMEOUT_MS) });
+      if (!res.ok) { await res.body?.cancel().catch(() => {}); throw new Error(`HTTP ${res.status}`); }
+      return sha256(tracked(await res.text(), w.track));
+    }
+    case "tool": {
+      // A watch only ever reads: anything not classified a read is refused.
+      const k = classifyTool(target).kind;
+      if (k !== "read") throw new Error(`refused: ${target} is a ${k} tool, a watch only reads`);
+      if (!w.server) throw new Error("tool watch needs a server");
+      const call = deps.callTool ?? ((u, t, a) => callMcpTool(u, t, a, { timeoutMs: WATCH_TIMEOUT_MS }));
+      return sha256(tracked(await call(w.server, target, w.args ?? {}), w.track));
+    }
+    default:
+      throw new Error(`unknown watch kind: ${String((w as { kind?: unknown }).kind)}`);
+  }
+}
+
+/**
+ * Check a watch loop when its check is due. Updates entry.watch and returns
+ * true only when the fingerprint changed since the last good observation.
+ */
+export async function checkWatch(loop: Pick<Loop, "enabled" | "status" | "on" | "watch">, entry: { watch?: WatchState }, cwd: string, now = Date.now(), deps: WatchDeps = {}): Promise<boolean> {
+  const w = loop.watch;
+  if (!w || !loop.enabled || loop.status !== "active" || loop.on) return false;
+  const st = entry.watch;
+  if (st && now < st.nextCheck) return false;
+  const every = watchEveryMs(w);
+  try {
+    const fp = await watchFingerprint(w, cwd, deps);
+    const changed = !!st?.fp && st.fp !== fp;
+    entry.watch = { fp, lastCheck: now, nextCheck: now + every, ...(changed ? { changedTs: now } : st?.changedTs ? { changedTs: st.changedTs } : {}) };
+    return changed;
+  } catch (e) {
+    const failures = (st?.failures ?? 0) + 1;
+    entry.watch = { ...(st ?? {}), lastCheck: now, nextCheck: now + Math.min(every * 2 ** failures, WATCH_MAX_BACKOFF_MS), error: String((e as Error)?.message ?? e).slice(0, 200), failures };
+    return false;
+  }
 }
 
 function todayYmd(): string { return new Date().toISOString().slice(0, 10); }
@@ -999,8 +1108,18 @@ export async function fireEventTriggers(cfg: LoopsConfig, items: { key: string; 
 async function runDomain(domainDir: string, cfg: LoopsConfig, now: number): Promise<number> {
   const doc = readDoc(domainDir, resolve(cfg.vaultPath));
   if (!doc) return 0;
+  const rt = readRuntime(domainDir);
   const due = doc.loops.filter((l) => isDue(l, now));
-  if (due.length === 0) return 0;
+  // Watch loops: fingerprint what they watch; run only the ones that changed.
+  let watched = false;
+  for (const l of doc.loops) {
+    if (!l.watch) continue;
+    const entry: LoopRtEntry = rt.loops[l.id] ?? { history: [], pending: [] };
+    const before = entry.watch?.lastCheck;
+    if (await checkWatch(l, entry, domainDir, now)) due.push(l);
+    if (entry.watch?.lastCheck !== before) { rt.loops[l.id] = entry; watched = true; }
+  }
+  if (due.length === 0) { if (watched) writeRuntime(domainDir, rt); return 0; }
 
   // The general domain dir maps to the label "general"; everything else by dir name.
   const domainLabel = resolve(domainDir) === resolve(generalDir(cfg.vaultPath)) || resolve(domainDir) === resolve(cfg.vaultPath) ? "general" : basename(domainDir);
@@ -1016,7 +1135,6 @@ async function runDomain(domainDir: string, cfg: LoopsConfig, now: number): Prom
   // steward and briefing loops below need one here.
   const cli = clis.find((c) => c.kind === cfg.provider) ?? clis[0];
 
-  const rt = readRuntime(domainDir);
   let advanced = 0;
   for (const loop of due) {
     try {

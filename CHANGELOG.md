@@ -8,6 +8,10 @@ The release page on GitHub mirrors the same notes for each tag:
 ---
 
 
+## Unreleased
+
+- Loops can run when something changes. A `watch` block on a loop (`files`, `command`, `http` or a read-only `tool`) takes a fingerprint every N minutes (default 15, minimum 5) with no AI model involved, and runs the loop only when it differs from the last one. `track` compares only the listed JSON fields. The first observation only records; errors back off and never run the loop; a tool that is not a read is refused. Inspired by Rakazo's routine watches.
+
 ## 1.10.20 (2026-11-28)
 
 - Routines survive a restart. The loops agent waited for a manual start after every login, so a restart stopped every routine until someone noticed. It now starts at login with learn and sync; each playbook's autonomy and the egress guard still limit what it does.
