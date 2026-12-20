@@ -459,6 +459,10 @@ export async function watchFingerprint(w: LoopWatch, cwd: string, deps: WatchDep
       const k = classifyTool(target).kind;
       if (k !== "read") throw new Error(`refused: ${target} is a ${k} tool, a watch only reads`);
       if (!w.server) throw new Error("tool watch needs a server");
+      if (!deps.callTool) {
+        const { isUnsafeRemoteUrl } = await import("./runners.ts");
+        if (isUnsafeRemoteUrl(w.server)) throw new Error(`refused unsafe tool watch server (SSRF guard): ${w.server.slice(0, 80)}`);
+      }
       const call = deps.callTool ?? ((u, t, a) => callMcpTool(u, t, a, { timeoutMs: WATCH_TIMEOUT_MS }));
       return sha256(tracked(await call(w.server, target, w.args ?? {}), w.track));
     }

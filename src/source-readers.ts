@@ -280,14 +280,14 @@ async function fetchManualHops(
   throw new Error("too many redirects");
 }
 
-function isAllowedWebUrl(u: URL, hosts?: string[]): boolean {
+function isAllowedWebUrl(u: URL, allowLocal: boolean, hosts?: string[]): boolean {
   const isLocal = u.protocol === "http:" && ["localhost", "127.0.0.1"].includes(u.hostname);
   if (hosts) {
     if (!hosts.includes(u.host.toLowerCase())) return false;
-    if (isLocal) return true;
+    if (isLocal) return allowLocal;
     return !isUnsafeRemoteUrl(u.href);
   }
-  if (isLocal) return true;
+  if (isLocal) return allowLocal;
   return !isUnsafeRemoteUrl(u.href);
 }
 
@@ -296,11 +296,15 @@ function isAllowedWebUrl(u: URL, hosts?: string[]): boolean {
 export async function probePage(url: string, opts: { fetch?: Fetch; timeoutMs?: number } = {}): Promise<PageProbe> {
   const f = opts.fetch ?? fetch;
   try {
+    const start = new URL(url);
+    // Only allow loopback hops if the caller explicitly started on loopback;
+    // a remote public URL must never redirect into localhost/127.0.0.1.
+    const startWasLocal = start.protocol === "http:" && ["localhost", "127.0.0.1"].includes(start.hostname);
     const { res: r, finalUrl } = await fetchManualHops(
       url,
       f,
       { method: "GET", headers: { accept: "text/html, application/rss+xml, application/atom+xml, */*" }, signal: AbortSignal.timeout(opts.timeoutMs ?? 10_000) },
-      (u) => { if (!isAllowedWebUrl(u)) throw new Error(`unsafe url: ${u.host}`); },
+      (u) => { if (!isAllowedWebUrl(u, startWasLocal)) throw new Error(`unsafe url: ${u.host}`); },
     );
     const type = r.headers.get("content-type") ?? "";
     const body = r.ok ? (await r.text()).slice(0, PAGE_CAP) : "";

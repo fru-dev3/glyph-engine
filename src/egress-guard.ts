@@ -266,7 +266,7 @@ export function gwsEgress(args: string[], selves: Set<string>): GwsEgress {
     // participants - unknowable here, so external (conservative).
     const audience: EgressAudience = recipients.length === 0 ? "external" : external ? "external" : "self";
     const hasAttachment = args.some(
-      (a) => a === "-a" || a === "--attach" || a.startsWith("--attach=") || a === "--upload" || a.startsWith("--upload="),
+      (a) => a === "-a" || a.startsWith("-a=") || (a.startsWith("-a") && a.length > 2 && !a.startsWith("--")) || a === "--attach" || a.startsWith("--attach=") || a === "--upload" || a.startsWith("--upload="),
     );
     return {
       audience,

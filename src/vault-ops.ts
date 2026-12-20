@@ -341,22 +341,27 @@ export interface RestoreArgs {
 /** Pre-inspect a tar.gz backup before extraction: reject symlinks, hardlinks,
  *  device/FIFO entries, absolute paths, `..` traversal, and any entry outside
  *  `<vaultBasename>/`, `config.json`, or `sessions.db` (prevents Tar Slip
- *  arbitrary file overwrite into `~/`). */
+ *  arbitrary file overwrite into `~/`). Uses `tar -tzf` for exact path names
+ *  (OS-independent, works on both BSD macOS and GNU Linux even with spaces)
+ *  and `tar -tvzf` strictly for entry type / link detection. */
 export async function validateBackupArchive(archivePath: string, expectedVaultName: string): Promise<void> {
-  const listProc = Bun.spawn(["tar", "-tvzf", archivePath], {
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(listProc.stdout).text(),
-    new Response(listProc.stderr).text(),
-    listProc.exited,
+  const [pathsProc, verboseProc] = [
+    Bun.spawn(["tar", "-tzf", archivePath], { stdout: "pipe", stderr: "pipe" }),
+    Bun.spawn(["tar", "-tvzf", archivePath], { stdout: "pipe", stderr: "pipe" }),
+  ];
+  const [pathsOut, pathsErr, pathsCode, verboseOut, verboseErr, verboseCode] = await Promise.all([
+    new Response(pathsProc.stdout).text(),
+    new Response(pathsProc.stderr).text(),
+    pathsProc.exited,
+    new Response(verboseProc.stdout).text(),
+    new Response(verboseProc.stderr).text(),
+    verboseProc.exited,
   ]);
-  if (code !== 0) {
-    throw new Error(`restoreVault: failed to inspect archive (exit ${code}): ${stderr.trim()}`);
+  if (pathsCode !== 0 || verboseCode !== 0) {
+    throw new Error(`restoreVault: failed to inspect archive: ${(pathsErr || verboseErr).trim()}`);
   }
-  const allowedRootFiles = new Set(["config.json", "sessions.db"]);
-  for (const rawLine of stdout.split("\n")) {
+  // 1. Verify every entry type is a regular file or directory (never symlink/hardlink/device/FIFO).
+  for (const rawLine of verboseOut.split("\n")) {
     const line = rawLine.trimEnd();
     if (!line) continue;
     const modeChar = line[0];
@@ -366,11 +371,12 @@ export async function validateBackupArchive(archivePath: string, expectedVaultNa
     if (line.includes(" -> ") || line.includes(" link to ")) {
       throw new Error(`restoreVault: refusing archive link entry (${line.slice(0, 120)})`);
     }
-    // Extract the path column (everything after the 8th whitespace-delimited field in BSD/GNU tar -tv).
-    const m = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.+)$/.exec(line)
-      ?? /^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.+)$/.exec(line);
-    const rawPath = (m?.[1] ?? "").trim();
-    if (!rawPath) throw new Error("restoreVault: could not parse archive entry path");
+  }
+  // 2. Verify every exact path from `tar -tzf` stays strictly inside expectedVaultName/ or allowed root files.
+  const allowedRootFiles = new Set(["config.json", "sessions.db"]);
+  for (const rawLine of pathsOut.split("\n")) {
+    const rawPath = rawLine.replace(/\r$/, "");
+    if (!rawPath) continue;
     if (rawPath.startsWith("/") || rawPath.includes("\0")) {
       throw new Error(`restoreVault: refusing absolute/invalid archive path "${rawPath}"`);
     }

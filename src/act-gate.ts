@@ -21,7 +21,7 @@
 // execution boundary, bias toward holding.
 
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve as pathResolve } from "node:path";
 import { tryAcquireLock } from "./file-lock.ts";
 import { scanSensitive, findingCategories, readEgressGuard } from "./egress-guard.ts";
@@ -134,9 +134,9 @@ export type ActVerdict = "allow" | "gate";
 export function classifyAct(toolName: string): ActVerdict {
   if (!toolName.startsWith("mcp__")) return "allow";
   if (ENGINE_OWNED.test(toolName)) return "allow";
-  const leaf = toolName.split("__").pop() ?? toolName;
+  const leaf = (toolName.split("__").pop() ?? toolName).replace(/([a-z])([A-Z])/g, "$1_$2");
   // Unambiguous write verbs win anywhere in the leaf (`get_or_create`,
-  // `find_and_delete`, `list_and_update`).
+  // `find_and_delete`, `list_and_update`, `get_createInvoice`).
   if (WRITE_ANYWHERE_RE.test(leaf)) return "gate";
   const head = (leaf.split(/[-_]/)[0] ?? "").toLowerCase();
   if (READ_RE.test(head)) return "allow";
@@ -384,18 +384,28 @@ const HOME_REF_RE = /(^|[\s"'=(])(~\/|~$|\$HOME\b|\$\{HOME\})/;
 // tracked), but it closes the cheapest, most common bypasses.
 const OBFUSC_EXEC_RE = /\b(base64|base32|xxd|openssl\s+enc|uudecode)\b[\s\S]*\|\s*(sh|bash|zsh|dash|python[0-9.]*|node|perl|ruby|osascript)\b|\beval\b|\|\s*(sh|bash|zsh)\s*$/;
 
-function resolveCanonical(vault: string, target: string): string | null {
+function resolveCanonical(vault: string, target: string, depth = 0): string | null {
+  if (depth > 8) return null; // symlink loop
   try {
     const vroot = realpathSync(vault);
     const abs = pathResolve(vault, target);
-    // Canonicalize the nearest EXISTING ancestor (so a not-yet-created file
-    // still gets symlink normalization - e.g. /tmp -> /private/tmp on macOS),
-    // then re-append the missing tail. Catches `..` escapes and symlink-outs.
+    // Walk up until we find an existing path OR a dangling symlink. Checking
+    // lstatSync catches dangling symlinks (e.g. `<vault>/link -> _meta/act_grants.json`
+    // before the target file exists), which realpathSync/existsSync miss!
     let dir = abs;
     const tail: string[] = [];
     while (true) {
-      try { dir = realpathSync(dir); break; }
-      catch {
+      try {
+        const st = lstatSync(dir);
+        if (st.isSymbolicLink()) {
+          const linkTarget = readlinkSync(dir);
+          const nextAbs = pathResolve(pathResolve(dir, ".."), linkTarget);
+          const combined = tail.length ? pathResolve(nextAbs, ...tail) : nextAbs;
+          return resolveCanonical(vault, combined, depth + 1);
+        }
+        dir = realpathSync(dir);
+        break;
+      } catch {
         const parent = pathResolve(dir, "..");
         if (parent === dir) { dir = vroot; break; } // reached root without existing
         tail.unshift(dir.slice(parent.length + 1));
@@ -674,8 +684,8 @@ export async function runActGateHook(vault: string, domain: string, vaultLockOn 
   try {
     decision = gateToolCall(vault, domain, toolName, toolInput, vaultLockOn, { thread: threadIdFromEnv() });
   } catch (e) {
-    // Fail closed for gated shapes, open for builtins.
-    decision = classifyAct(toolName) === "allow"
+    // Fail closed whenever Vault Lock is on OR for any gated connector shape.
+    decision = !vaultLockOn && classifyAct(toolName) === "allow"
       ? { action: "allow" }
       : { action: "deny", reason: `Glyph Engine's action gate errored (${(e as Error).message}); the action was not run.` };
   }

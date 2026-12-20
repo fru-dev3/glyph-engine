@@ -31,10 +31,25 @@ function skill(mcpPath: string) {
   };
 }
 
-afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
+const savedVaultMcp = process.env.PREVAIL_ALLOW_VAULT_MCP;
+afterAll(() => {
+  rmSync(ROOT, { recursive: true, force: true });
+  if (savedVaultMcp === undefined) delete process.env.PREVAIL_ALLOW_VAULT_MCP;
+  else process.env.PREVAIL_ALLOW_VAULT_MCP = savedVaultMcp;
+});
 
 describe("runSkillMcp", () => {
+  test("refused by default without PREVAIL_ALLOW_VAULT_MCP=1", async () => {
+    delete process.env.PREVAIL_ALLOW_VAULT_MCP;
+    delete process.env.PREVAIL_ALLOW_VAULT_SHELL;
+    const mock = writeMock();
+    const r = await runSkillMcp(skill(mock) as Parameters<typeof runSkillMcp>[0], {}, {});
+    expect(r.ok).toBe(false);
+    expect(r.message).toContain("PREVAIL_ALLOW_VAULT_MCP=1");
+  });
+
   test("initialize + tools/call against a mock MCP server, writes output", async () => {
+    process.env.PREVAIL_ALLOW_VAULT_MCP = "1";
     const mock = writeMock();
     const r = await runSkillMcp(skill(mock) as Parameters<typeof runSkillMcp>[0], {}, {});
     expect(r.ok).toBe(true);
@@ -44,6 +59,7 @@ describe("runSkillMcp", () => {
   });
 
   test("refuses unsafe mcp_command", async () => {
+    process.env.PREVAIL_ALLOW_VAULT_MCP = "1";
     const s = skill("../evil"); s.extra.mcp_command = "../evil";
     const r = await runSkillMcp(s as Parameters<typeof runSkillMcp>[0], {}, {});
     expect(r.ok).toBe(false);
@@ -51,12 +67,14 @@ describe("runSkillMcp", () => {
   });
 
   test("missing mcp_command/tool errors", async () => {
+    process.env.PREVAIL_ALLOW_VAULT_MCP = "1";
     const s = skill("x"); s.extra = { mcp_command: "", tool: "", args: "", save: "" } as typeof s.extra;
     const r = await runSkillMcp(s as Parameters<typeof runSkillMcp>[0], {}, {});
     expect(r.ok).toBe(false);
   });
 
   test("${env.X} in mcp_command resolves from process.env before validation", async () => {
+    process.env.PREVAIL_ALLOW_VAULT_MCP = "1";
     const mock = writeMock();
     process.env.TEST_MCP_CMD = mock;
     try {

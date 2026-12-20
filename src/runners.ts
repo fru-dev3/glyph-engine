@@ -459,6 +459,14 @@ export async function runSkillMcp(
   opts: SkillRunOpts = {},
 ): Promise<SkillRunResult> {
   const started = Date.now();
+  if (process.env.PREVAIL_ALLOW_VAULT_MCP !== "1" && process.env.PREVAIL_ALLOW_VAULT_SHELL !== "1") {
+    return {
+      ok: false,
+      message: `mcp skill "${skill.id}" refused — vault MCP command execution is disabled (set PREVAIL_ALLOW_VAULT_MCP=1 or PREVAIL_ALLOW_VAULT_SHELL=1 to enable)`,
+      outputsWritten: [],
+      durationMs: 0,
+    };
+  }
   const rawCmd = typeof skill.extra?.mcp_command === "string" ? skill.extra.mcp_command : "";
   // Resolve ${env.X} references so connector manifests can point mcp_command
   // to an env var (e.g. ${env.GMAIL_MCP_COMMAND}) without hardcoding a binary.
@@ -602,6 +610,7 @@ export function isUnsafeRemoteUrl(raw: string): boolean {
   if (u.protocol !== "https:") return true;
   let h = u.hostname.toLowerCase();
   if (h.startsWith("[") && h.endsWith("]")) h = h.slice(1, -1); // strip IPv6 brackets
+  h = h.replace(/\.+$/, ""); // strip trailing FQDN dot(s) (`localhost.`)
   if (!h) return true;
   // Single-label numeric/hex host with no dot/colon = decimal/hex IP literal that
   // bypasses dotted-quad checks (e.g. 2130706433 or 0x7f000001 == 127.0.0.1).
@@ -613,11 +622,14 @@ export function isUnsafeRemoteUrl(raw: string): boolean {
     const a = Number(v4[1]), b = Number(v4[2]);
     if (isUnsafeIpv4Octets(a, b)) return true;
   }
-  // IPv6 loopback / unspecified / ULA (fc00::/7) / link-local (fe80::/10) / NAT64 (64:ff9b::/96).
+  // IPv6 loopback / unspecified / ULA (fc00::/7) / link-local (fe80::/10) / multicast (ff00::/8) / NAT64 (64:ff9b::/96).
   if (h === "::1" || h === "::") return true;
   if (/^f[cd][0-9a-f]{0,2}:/.test(h)) return true;
   if (/^fe[89ab][0-9a-f]:/.test(h)) return true;
+  if (/^ff[0-9a-f]{2}:/.test(h)) return true;
   if (/^64:ff9b:/.test(h)) return true;
+  // IPv4-compatible IPv6 (e.g. ::127.0.0.1, ::7f00:1, ::a9fe:a9fe).
+  if (/^::([0-9a-f]{1,4}:[0-9a-f]{1,4}|\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.test(h)) return true;
   // IPv4-mapped IPv6 (e.g. ::ffff:169.254.169.254, ::ffff:a9fe:a9fe,
   // 0:0:0:0:0:ffff:7f00:1) — decode ALL representations back to IPv4 octets.
   if (/(^|:)ffff:/i.test(h)) {
@@ -720,6 +732,7 @@ export async function runSkillBrowser(
     if (typeof skill.extra?.selector === "string") selector = await substituteFull(skill.extra.selector, skill, inputs, opts);
   } catch (e) { return { ok: false, message: String(e instanceof Error ? e.message : e), outputsWritten: [], durationMs: 0 }; }
   if (!/^https?:\/\//.test(url)) return { ok: false, message: `browser url must be http(s): ${url.slice(0, 40)}`, outputsWritten: [], durationMs: 0 };
+  if (isUnsafeRemoteUrl(url)) return { ok: false, message: `refusing unsafe browser url (SSRF guard): ${url.slice(0, 60)}`, outputsWritten: [], durationMs: 0 };
 
   // Reuse a saved login session if one exists (captured by runBrowserLogin during
   // connect). This is what lets a headless scrape get PAST an auth wall: the

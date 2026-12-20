@@ -120,11 +120,12 @@ function hasForbiddenReadFlag(args: string[]): boolean {
     if (!raw || !raw.startsWith("-")) continue;
     const lower = raw.toLowerCase();
     if (
-      lower === "-o" || lower.startsWith("-o=") || (raw.startsWith("-o") && raw.length > 2 && !raw.startsWith("--")) ||
+      lower === "-o" || lower.startsWith("-o=") || (lower.startsWith("-o") && raw.length > 2 && !raw.startsWith("--")) ||
       lower === "--output" || lower.startsWith("--output=") ||
       lower === "--unmasked" || lower.startsWith("--unmasked=") ||
       lower === "--upload" || lower.startsWith("--upload=") ||
-      lower === "-a" || lower === "--attach" || lower.startsWith("--attach=") ||
+      lower === "-a" || lower.startsWith("-a=") || (raw.startsWith("-a") && raw.length > 2 && !raw.startsWith("--")) ||
+      lower === "--attach" || lower.startsWith("--attach=") ||
       lower === "--json" || lower.startsWith("--json=")
     ) {
       return true;

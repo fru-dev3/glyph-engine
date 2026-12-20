@@ -210,13 +210,19 @@ function assertSafeDomainSegment(domain: string): void {
 }
 
 export function resolveDomainDir(vaultPath: string, domain: string): string {
-  assertSafeDomainSegment(domain);
-  // App-scope keys (`_app-<id>`) belong with the app, not among domains. Route
-  // them to data/apps/<id>/_scope so no data/domains/_app-<id> shadow appears.
+  // App-scope keys (`_app-<id>`) and mission scopes (`mission/<slug>` / `_mission-<slug>`)
+  // validate their own extracted slugs before falling through to plain domain names.
   const scopeId = appScopeId(domain);
-  if (scopeId) return join(appsContainer(vaultPath), scopeId, APP_SCOPE_SUBDIR);
+  if (scopeId) {
+    assertSafeDomainSegment(scopeId);
+    return join(appsContainer(vaultPath), scopeId, APP_SCOPE_SUBDIR);
+  }
   const mission = missionScopeSlug(domain);
-  if (mission) return join(dataRoot(vaultPath), MISSIONS_DIR, mission);
+  if (mission) {
+    assertSafeDomainSegment(mission);
+    return join(dataRoot(vaultPath), MISSIONS_DIR, mission);
+  }
+  assertSafeDomainSegment(domain);
   const v4 = join(dataRoot(vaultPath), DOMAINS_DIR, domain);
   if (existsSync(v4)) return v4;
   const v3 = join(vaultPath, DOMAINS_DIR, domain);
@@ -232,13 +238,17 @@ export function resolveDomainDir(vaultPath: string, domain: string): string {
 // Where a NEW domain should be created: the canonical home under the effective
 // content root (data/domains once migrated, else domains/).
 export function newDomainDir(vaultPath: string, domain: string): string {
-  assertSafeDomainSegment(domain);
-  // Same app-scope rerouting as resolveDomainDir: a brand-new `_app-<id>` scope
-  // is created under data/apps/<id>/_scope, never data/domains/.
   const scopeId = appScopeId(domain);
-  if (scopeId) return join(appsContainer(vaultPath), scopeId, APP_SCOPE_SUBDIR);
+  if (scopeId) {
+    assertSafeDomainSegment(scopeId);
+    return join(appsContainer(vaultPath), scopeId, APP_SCOPE_SUBDIR);
+  }
   const mission = missionScopeSlug(domain);
-  if (mission) return join(dataRoot(vaultPath), MISSIONS_DIR, mission);
+  if (mission) {
+    assertSafeDomainSegment(mission);
+    return join(dataRoot(vaultPath), MISSIONS_DIR, mission);
+  }
+  assertSafeDomainSegment(domain);
   return join(dataRoot(vaultPath), DOMAINS_DIR, domain);
 }
 
