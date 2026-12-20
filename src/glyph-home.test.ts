@@ -8,11 +8,14 @@ describe("glyphHome", () => {
   it("uses ~/.glyph when it exists", () => {
     expect(glyphHome("/h", {}, (p) => p === "/h/.glyph")).toBe("/h/.glyph");
   });
-  it("falls back to ~/.prevail when ~/.glyph is absent", () => {
-    expect(glyphHome("/h", {}, () => false)).toBe("/h/.prevail");
+  it("defaults to ~/.glyph when neither folder exists", () => {
+    expect(glyphHome("/h", {}, () => false)).toBe("/h/.glyph");
+  });
+  it("falls back to ~/.prevail only when ~/.glyph is absent and ~/.prevail exists", () => {
+    expect(glyphHome("/h", {}, (p) => p === "/h/.prevail")).toBe("/h/.prevail");
   });
   it("ignores an empty GLYPH_HOME", () => {
-    expect(glyphHome("/h", { GLYPH_HOME: "" }, () => false)).toBe("/h/.prevail");
+    expect(glyphHome("/h", { GLYPH_HOME: "" }, () => false)).toBe("/h/.glyph");
   });
 });
 
@@ -36,8 +39,9 @@ describe("invokedName", () => {
     expect(invokedName(["/usr/bin/prevail"])).toBe("prevail");
     expect(invokedName(["/usr/bin/glyph-bot"])).toBe("glyph-bot");
   });
-  it("skips unrelated names and defaults to glyph-bot", () => {
+  it("skips unrelated names and /$bunfs/ virtual entries and defaults to glyph-bot", () => {
     expect(invokedName(["/x/src/index.tsx", "bun"])).toBe("glyph-bot");
+    expect(invokedName(["/$bunfs/root/prevail", "/usr/local/bin/glyph-bot"])).toBe("glyph-bot");
     expect(invokedName(["/x/index.tsx", "/y/prevail"])).toBe("prevail");
   });
 });

@@ -789,14 +789,14 @@ function parseArgs(argv: string[]): Args {
 }
 
 function printHelp() {
-  console.log(`Glyph Bot (the Glyph Engine): a terminal cockpit for your life domains. The command is glyph-bot; prevail is the same program under its old name.
+  console.log(`Glyph Bot (the Glyph Engine): a terminal cockpit for your life domains.
 
 USAGE
   glyph-bot                   boot the cockpit (uses your saved vault)
   glyph-bot init              run the first-run wizard
   glyph-bot demo              ignore config, boot the synthetic vault
   glyph-bot doctor            check installed AI clis + vault shape
-  glyph-bot doctor --debug    also print the last 50 entries from ~/.prevail/debug.log
+  glyph-bot doctor --debug    also print the last 50 entries from ~/.glyph/debug.log
   glyph-bot schedule [...]    manage embedded cron-style schedules
   glyph-bot telegram [...]    configure the Telegram bot bridge
   glyph-bot briefing [...]    schedule per-domain prompts (e.g. daily 7am wealth digest)

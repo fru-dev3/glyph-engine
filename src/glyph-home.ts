@@ -25,7 +25,9 @@ export function glyphHome(
   const forced = env.GLYPH_HOME;
   if (forced && forced.length > 0) return forced;
   const next = join(home, ".glyph");
-  return exists(next) ? next : join(home, ".prevail");
+  if (exists(next)) return next;
+  const legacy = join(home, ".prevail");
+  return exists(legacy) ? legacy : next;
 }
 
 /** Make every PREVAIL_X read also see GLYPH_X. GLYPH_X wins when both are set.
@@ -38,10 +40,11 @@ export function aliasGlyphEnv(env: Env = process.env): void {
 }
 
 /** Which of the two command names started this process (default: the new one).
- *  Looks at each candidate path's file name, so a symlink or a bin shim works. */
+ *  Looks at each candidate path's file name, so a symlink or a bin shim works.
+ *  Skips Bun's virtual `/$bunfs/` path so compiled binaries honor their installed binary name. */
 export function invokedName(candidates: Array<string | undefined>): string {
   for (const c of candidates) {
-    if (!c) continue;
+    if (!c || c.startsWith("/$bunfs/")) continue;
     const base = basename(c).replace(/\.(tsx?|js)$/, "");
     if (base === COMMAND_NAME || base === LEGACY_COMMAND_NAME) return base;
   }
@@ -49,7 +52,7 @@ export function invokedName(candidates: Array<string | undefined>): string {
 }
 
 export function commandName(): string {
-  return invokedName([process.argv[1], process.argv0, process.execPath]);
+  return invokedName([process.argv0, process.execPath, process.argv[1]]);
 }
 
 aliasGlyphEnv();

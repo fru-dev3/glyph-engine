@@ -7,6 +7,7 @@ import { describe, test, expect, afterEach } from "bun:test";
 import { existsSync, mkdirSync, writeFileSync, readFileSync, rmSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
+import { glyphHome } from "./glyph-home.ts";
 import {
   browserProfileDir,
   browserProfilePath,
@@ -29,8 +30,8 @@ afterEach(() => {
 });
 
 describe("browserProfilesRoot / browserProfilePath", () => {
-  test("root is ~/.prevail/browser-profiles, under home", () => {
-    expect(root).toBe(join(homedir(), ".prevail", "browser-profiles"));
+  test("root is <glyphHome>/browser-profiles, under home", () => {
+    expect(root).toBe(join(glyphHome(), "browser-profiles"));
     expect(root.startsWith(homedir())).toBe(true);
   });
 
@@ -76,7 +77,7 @@ describe("browserProfileDir", () => {
     const dir = browserProfileDir(id);
     expect(dir).toBe(join(root, id, "profile"));
     expect(existsSync(dir)).toBe(true);
-    expect(dir.startsWith(join(homedir(), ".prevail", "browser-profiles"))).toBe(true);
+    expect(dir.startsWith(join(glyphHome(), "browser-profiles"))).toBe(true);
   });
 
   test("one-time migration moves a legacy in-vault profile out to the new home", () => {
