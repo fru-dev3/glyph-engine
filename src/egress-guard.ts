@@ -224,7 +224,7 @@ function paramsStrings(args: string[]): { texts: string[]; recipients: string[];
   const texts: string[] = [];
   const recipients: string[] = [];
   let attendees = false;
-  for (const raw of flagValues(args, ["params"])) {
+  for (const raw of flagValues(args, ["params", "json"])) {
     try {
       const walk = (v: unknown, key: string) => {
         if (typeof v === "string") {
@@ -265,7 +265,14 @@ export function gwsEgress(args: string[], selves: Set<string>): GwsEgress {
     // Replies/forwards without explicit recipients go to the thread's
     // participants - unknowable here, so external (conservative).
     const audience: EgressAudience = recipients.length === 0 ? "external" : external ? "external" : "self";
-    return { audience, texts: [...flagValues(args, ["subject", "body", "message"]), ...p.texts] };
+    const hasAttachment = args.some(
+      (a) => a === "-a" || a === "--attach" || a.startsWith("--attach=") || a === "--upload" || a.startsWith("--upload="),
+    );
+    return {
+      audience,
+      texts: [...flagValues(args, ["subject", "body", "message"]), ...p.texts],
+      ...(audience !== "self" && hasAttachment ? { unscannable: true } : {}),
+    };
   }
 
   if (svc === "calendar") {

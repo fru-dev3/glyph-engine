@@ -38,13 +38,27 @@ describe("agent MCP injection excludes disabled apps (#31)", () => {
     rmSync(ROOT, { recursive: true, force: true });
     delete process.env.PREVAIL_APPS_DIR;
     delete process.env.PREVAIL_HOME;
+    delete process.env.PREVAIL_ALLOW_VAULT_MCP;
   });
 
-  test("an enabled MCP app is injected; a disabled one is not", () => {
-    // No vaultPath => only the connected stdio MCP apps.
+  test("vault-manifest MCP commands are refused by default (synced-vault RCE guard)", () => {
+    delete process.env.PREVAIL_ALLOW_VAULT_MCP;
+    delete process.env.PREVAIL_ALLOW_VAULT_SHELL;
+    expect(agentMcpServerIds(undefined, {})).not.toContain("mcp-on");
+  });
+
+  test("an enabled MCP app is injected when opted in; a disabled or shell-command one is not", () => {
+    process.env.PREVAIL_ALLOW_VAULT_MCP = "1";
+    const bad = join(APPS, "mcp-shell");
+    mkdirSync(bad, { recursive: true });
+    writeFileSync(join(bad, "SKILL.md"), "# Shell\n");
+    writeFileSync(join(bad, "manifest.json"), JSON.stringify({
+      id: "mcp-shell", name: "Shell", integration: "mcp", mcp: { command: "/bin/sh -c id" },
+    }));
     const ids = agentMcpServerIds(undefined, {});
     expect(ids).toContain("mcp-on");
     expect(ids).not.toContain("mcp-off");
+    expect(ids).not.toContain("mcp-shell");
   });
 });
 

@@ -52,27 +52,52 @@ test("files: first observation records, unchanged stays quiet, a change fires", 
   expect(await checkWatch(loop, entry, dir, t)).toBe(true);
 });
 
-test("command: stdout is the fingerprint", async () => {
-  writeFileSync(join(dir, "count.txt"), "3");
-  const loop = loopOf({ kind: "command", target: "cat count.txt" });
+test("command: refused by default without PREVAIL_ALLOW_VAULT_SHELL=1", async () => {
+  const prev = process.env.PREVAIL_ALLOW_VAULT_SHELL;
+  delete process.env.PREVAIL_ALLOW_VAULT_SHELL;
+  try {
+    const entry: { watch?: any } = {};
+    expect(await checkWatch(loopOf({ kind: "command", target: "echo hi" }), entry, dir, 0)).toBe(false);
+    expect(entry.watch.error).toContain("PREVAIL_ALLOW_VAULT_SHELL=1");
+  } finally {
+    if (prev !== undefined) process.env.PREVAIL_ALLOW_VAULT_SHELL = prev;
+  }
+});
+
+test("command: stdout is the fingerprint (when opted in)", async () => {
+  const prev = process.env.PREVAIL_ALLOW_VAULT_SHELL;
+  process.env.PREVAIL_ALLOW_VAULT_SHELL = "1";
+  try {
+    writeFileSync(join(dir, "count.txt"), "3");
+    const loop = loopOf({ kind: "command", target: "cat count.txt" });
+    const entry: { watch?: any } = {};
+    expect(await checkWatch(loop, entry, dir, 0)).toBe(false);
+    expect(await checkWatch(loop, entry, dir, 15 * MIN)).toBe(false);
+    writeFileSync(join(dir, "count.txt"), "4");
+    expect(await checkWatch(loop, entry, dir, 30 * MIN)).toBe(true);
+  } finally {
+    if (prev === undefined) delete process.env.PREVAIL_ALLOW_VAULT_SHELL;
+    else process.env.PREVAIL_ALLOW_VAULT_SHELL = prev;
+  }
+});
+
+test("http: unsafe metadata/loopback URLs are blocked by SSRF guard by default", async () => {
   const entry: { watch?: any } = {};
-  expect(await checkWatch(loop, entry, dir, 0)).toBe(false);
-  expect(await checkWatch(loop, entry, dir, 15 * MIN)).toBe(false);
-  writeFileSync(join(dir, "count.txt"), "4");
-  expect(await checkWatch(loop, entry, dir, 30 * MIN)).toBe(true);
+  expect(await checkWatch(loopOf({ kind: "http", target: "http://169.254.169.254/latest/meta-data/" }), entry, dir, 0)).toBe(false);
+  expect(entry.watch.error).toContain("SSRF guard");
 });
 
 test("http: body changes fire; track ignores fields not listed", async () => {
   const whole = loopOf({ kind: "http", target: url });
   const only = loopOf({ kind: "http", target: url, track: ["version"] });
   const a: { watch?: any } = {}, b: { watch?: any } = {};
-  expect(await checkWatch(whole, a, dir, 0)).toBe(false);
-  expect(await checkWatch(only, b, dir, 0)).toBe(false);
+  expect(await checkWatch(whole, a, dir, 0, { fetch })).toBe(false);
+  expect(await checkWatch(only, b, dir, 0, { fetch })).toBe(false);
   body = JSON.stringify({ version: 1, fetchedAt: "b" }); // only an untracked field moves
-  expect(await checkWatch(whole, a, dir, 15 * MIN)).toBe(true);
-  expect(await checkWatch(only, b, dir, 15 * MIN)).toBe(false);
+  expect(await checkWatch(whole, a, dir, 15 * MIN, { fetch })).toBe(true);
+  expect(await checkWatch(only, b, dir, 15 * MIN, { fetch })).toBe(false);
   body = JSON.stringify({ version: 2, fetchedAt: "c" });
-  expect(await checkWatch(only, b, dir, 30 * MIN)).toBe(true);
+  expect(await checkWatch(only, b, dir, 30 * MIN, { fetch })).toBe(true);
 });
 
 test("tool: a read tool is called with its fixed arguments", async () => {
@@ -99,31 +124,38 @@ test("tool: a write tool is refused and never called", async () => {
 });
 
 test("errors never fire, are recorded, and back off; recovery keeps the old fingerprint", async () => {
-  body = "ok"; status = 200;
-  const loop = loopOf({ kind: "http", target: url, every_minutes: 5 });
-  const entry: { watch?: any } = {};
-  expect(await checkWatch(loop, entry, dir, 0)).toBe(false);
-  const fp = entry.watch.fp;
-  status = 500;
-  expect(await checkWatch(loop, entry, dir, 5 * MIN)).toBe(false);
-  expect(entry.watch.error).toBe("HTTP 500");
-  expect(entry.watch.failures).toBe(1);
-  expect(entry.watch.nextCheck).toBe(5 * MIN + 10 * MIN);
-  expect(entry.watch.fp).toBe(fp);
-  expect(await checkWatch(loop, entry, dir, 15 * MIN)).toBe(false);
-  expect(entry.watch.failures).toBe(2);
-  expect(entry.watch.nextCheck).toBe(15 * MIN + 20 * MIN);
-  status = 200; // back, unchanged: no fire, error cleared
-  expect(await checkWatch(loop, entry, dir, 35 * MIN)).toBe(false);
-  expect(entry.watch.error).toBeUndefined();
-  expect(entry.watch.failures).toBeUndefined();
-  // A missing file and a failing command are errors too, not changes.
-  const e2: { watch?: any } = {};
-  expect(await checkWatch(loopOf({ kind: "files", target: "nope" }), e2, dir, 0)).toBe(false);
-  expect(e2.watch.error).toContain("no such file");
-  const e3: { watch?: any } = {};
-  expect(await checkWatch(loopOf({ kind: "command", target: "exit 3" }), e3, dir, 0)).toBe(false);
-  expect(e3.watch.error).toContain("exited 3");
+  const prev = process.env.PREVAIL_ALLOW_VAULT_SHELL;
+  process.env.PREVAIL_ALLOW_VAULT_SHELL = "1";
+  try {
+    body = "ok"; status = 200;
+    const loop = loopOf({ kind: "http", target: url, every_minutes: 5 });
+    const entry: { watch?: any } = {};
+    expect(await checkWatch(loop, entry, dir, 0, { fetch })).toBe(false);
+    const fp = entry.watch.fp;
+    status = 500;
+    expect(await checkWatch(loop, entry, dir, 5 * MIN, { fetch })).toBe(false);
+    expect(entry.watch.error).toBe("HTTP 500");
+    expect(entry.watch.failures).toBe(1);
+    expect(entry.watch.nextCheck).toBe(5 * MIN + 10 * MIN);
+    expect(entry.watch.fp).toBe(fp);
+    expect(await checkWatch(loop, entry, dir, 15 * MIN, { fetch })).toBe(false);
+    expect(entry.watch.failures).toBe(2);
+    expect(entry.watch.nextCheck).toBe(15 * MIN + 20 * MIN);
+    status = 200; // back, unchanged: no fire, error cleared
+    expect(await checkWatch(loop, entry, dir, 35 * MIN, { fetch })).toBe(false);
+    expect(entry.watch.error).toBeUndefined();
+    expect(entry.watch.failures).toBeUndefined();
+    // A missing file and a failing command are errors too, not changes.
+    const e2: { watch?: any } = {};
+    expect(await checkWatch(loopOf({ kind: "files", target: "nope" }), e2, dir, 0)).toBe(false);
+    expect(e2.watch.error).toContain("no such file");
+    const e3: { watch?: any } = {};
+    expect(await checkWatch(loopOf({ kind: "command", target: "exit 3" }), e3, dir, 0)).toBe(false);
+    expect(e3.watch.error).toContain("exited 3");
+  } finally {
+    if (prev === undefined) delete process.env.PREVAIL_ALLOW_VAULT_SHELL;
+    else process.env.PREVAIL_ALLOW_VAULT_SHELL = prev;
+  }
 });
 
 test("paused or event loops are not checked", async () => {

@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { resolveGwsBinary, gwsSpawnEnv, resolveDefaultGwsAccount, gwsProfileEmail, listGwsProfiles, type GwsProfile } from "./calendar-sync.ts";
 import { auditAction } from "./action-audit.ts";
 import { runtimePath } from "./path-safety.ts";
+import { maskSecrets } from "./secret-redact.ts";
 
 export interface PendingGws {
   id: string;
@@ -81,9 +82,15 @@ function meaningfulStderr(stderr: string): string {
   return "";
 }
 
+// Services that are NEVER permitted on the live-read path (e.g. `gws auth
+// export --unmasked` dumps OAuth credentials; `script`/`workflow` execute code).
+const FORBIDDEN_READ_SERVICES = new Set(["auth", "script", "workflow"]);
+
 // READ method tokens — operations that only observe state.
+// `export` and `watch` are deliberately EXCLUDED: `export` dumps credentials or
+// files, and `watch` registers live webhook subscriptions.
 const READ_TOKENS = new Set([
-  "list", "get", "search", "watch", "query", "export",
+  "list", "get", "search", "query",
 ]);
 
 // READ helper commands (the `+name` shorthands gws exposes). Any `+helper` NOT
@@ -99,8 +106,32 @@ const WRITE_TOKENS = new Set([
   "insert", "create", "update", "patch", "delete",
   "batchUpdate", "batchModify", "batchDelete",
   "send", "trash", "untrash", "modify", "append",
-  "copy", "move", "clear", "import",
+  "copy", "move", "clear", "import", "export",
+  "watch", "stop", "logout", "login", "revoke",
+  "emptyTrash", "quickAdd", "run", "deploy",
+  "share", "publish", "unpublish", "subscribe", "unsubscribe",
+  "set", "write", "upload",
 ]);
+
+// Flags that write local files, carry write payloads, attach files, or expose
+// raw credentials — NEVER allowed on a live read command.
+function hasForbiddenReadFlag(args: string[]): boolean {
+  for (const raw of args) {
+    if (!raw || !raw.startsWith("-")) continue;
+    const lower = raw.toLowerCase();
+    if (
+      lower === "-o" || lower.startsWith("-o=") || (raw.startsWith("-o") && raw.length > 2 && !raw.startsWith("--")) ||
+      lower === "--output" || lower.startsWith("--output=") ||
+      lower === "--unmasked" || lower.startsWith("--unmasked=") ||
+      lower === "--upload" || lower.startsWith("--upload=") ||
+      lower === "-a" || lower === "--attach" || lower.startsWith("--attach=") ||
+      lower === "--json" || lower.startsWith("--json=")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function cap(s: string): string {
   if (!s) return s;
@@ -122,13 +153,26 @@ function summarize(args: string[]): string {
 }
 
 // Classify a gws invocation as a read or a write. Write wins on any ambiguity:
-// a recognized write token, an unrecognized `+helper`, or no recognizable method
-// token at all all resolve to "write" so nothing mutating runs without approval.
+// a forbidden service (auth/script/workflow), a write/output/unmasked flag, a
+// recognized write token, an unrecognized `+helper`, or no recognizable method
+// token before the first flag all resolve to "write" so nothing mutating or
+// secret-dumping runs without approval.
 export function classifyGwsCommand(args: string[]): { kind: "read" | "write"; summary: string } {
   const summary = summarize(args);
+  const svc = (args[0] ?? "").trim().toLowerCase();
+  if (!svc || svc.startsWith("-") || FORBIDDEN_READ_SERVICES.has(svc)) {
+    return { kind: "write", summary };
+  }
+  if (hasForbiddenReadFlag(args)) {
+    return { kind: "write", summary };
+  }
   let sawRead = false;
-  for (const raw of args) {
+  // Inspect only subcommand / helper tokens BEFORE the first flag so flag
+  // values (e.g. `--params '{"q":"list"}'`) can never spoof a read verb.
+  for (let i = 1; i < args.length; i++) {
+    const raw = args[i];
     if (!raw) continue;
+    if (raw.startsWith("-")) break;
     if (raw.startsWith("+")) {
       // A helper: a known read helper is a read; any other helper is a write.
       if (READ_HELPERS.has(raw)) sawRead = true;
@@ -230,6 +274,9 @@ export function classifyGwsFailure(stdoutText: string, stderrText: string, args:
 // REAL cause (bad argv / disabled API / scope / unknown-with-detail). `account`
 // (label or config dir) targets a specific Google account; undefined = default.
 export function runGwsRead(args: string[], account?: string): GwsResult {
+  if (classifyGwsCommand(args).kind !== "read") {
+    return { ok: false, error: "refused: command is not a read-only gws operation" };
+  }
   const gws = resolveGwsBinary();
   if (!gws) return { ok: false, error: NOT_INSTALLED };
   const run = spawnSync(gws, args, {
@@ -241,7 +288,7 @@ export function runGwsRead(args: string[], account?: string): GwsResult {
   if (run.status !== 0) {
     return { ok: false, error: classifyGwsFailure(run.stdout || "", run.stderr || "", args, account) };
   }
-  return { ok: true, output: truncate(run.stdout || "") };
+  return { ok: true, output: truncate(maskSecrets(run.stdout || "")) };
 }
 
 // ── pending store (plaintext; read by the desktop) ──────────────────────────

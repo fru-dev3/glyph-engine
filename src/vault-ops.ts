@@ -338,6 +338,57 @@ export interface RestoreArgs {
   confirm?: (prompt: string) => Promise<string>;
 }
 
+/** Pre-inspect a tar.gz backup before extraction: reject symlinks, hardlinks,
+ *  device/FIFO entries, absolute paths, `..` traversal, and any entry outside
+ *  `<vaultBasename>/`, `config.json`, or `sessions.db` (prevents Tar Slip
+ *  arbitrary file overwrite into `~/`). */
+export async function validateBackupArchive(archivePath: string, expectedVaultName: string): Promise<void> {
+  const listProc = Bun.spawn(["tar", "-tvzf", archivePath], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(listProc.stdout).text(),
+    new Response(listProc.stderr).text(),
+    listProc.exited,
+  ]);
+  if (code !== 0) {
+    throw new Error(`restoreVault: failed to inspect archive (exit ${code}): ${stderr.trim()}`);
+  }
+  const allowedRootFiles = new Set(["config.json", "sessions.db"]);
+  for (const rawLine of stdout.split("\n")) {
+    const line = rawLine.trimEnd();
+    if (!line) continue;
+    const modeChar = line[0];
+    if (modeChar !== "-" && modeChar !== "d") {
+      throw new Error(`restoreVault: refusing unsafe archive entry type "${modeChar}" (${line.slice(0, 120)})`);
+    }
+    if (line.includes(" -> ") || line.includes(" link to ")) {
+      throw new Error(`restoreVault: refusing archive link entry (${line.slice(0, 120)})`);
+    }
+    // Extract the path column (everything after the 8th whitespace-delimited field in BSD/GNU tar -tv).
+    const m = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.+)$/.exec(line)
+      ?? /^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.+)$/.exec(line);
+    const rawPath = (m?.[1] ?? "").trim();
+    if (!rawPath) throw new Error("restoreVault: could not parse archive entry path");
+    if (rawPath.startsWith("/") || rawPath.includes("\0")) {
+      throw new Error(`restoreVault: refusing absolute/invalid archive path "${rawPath}"`);
+    }
+    const clean = rawPath.replace(/^\.\//, "").replace(/\/+$/, "");
+    if (!clean) continue;
+    const segs = clean.split("/");
+    if (segs.some((seg) => seg === ".." || seg === "")) {
+      throw new Error(`restoreVault: refusing path traversal in archive entry "${rawPath}"`);
+    }
+    const top = segs[0]!;
+    const inVault = top === expectedVaultName;
+    const isAllowedRootFile = segs.length === 1 && allowedRootFiles.has(top);
+    if (!inVault && !isAllowedRootFile) {
+      throw new Error(`restoreVault: refusing archive entry outside "${expectedVaultName}/": "${rawPath}"`);
+    }
+  }
+}
+
 export async function restoreVault(args: RestoreArgs): Promise<void> {
   const archive = resolve(args.archivePath);
   const target = resolve(args.targetVaultPath);
@@ -352,6 +403,9 @@ export async function restoreVault(args: RestoreArgs): Promise<void> {
       `restoreVault: confirmation mismatch — expected "${expected}", got "${answer.trim()}"`,
     );
   }
+  // Inspect archive contents BEFORE extracting into dirname(target).
+  await validateBackupArchive(archive, expected);
+
   // Make sure the target exists before we untar into it. tar will create
   // intermediate dirs but the parent must exist when we pass -C.
   if (!existsSync(target)) mkdirSync(target, { recursive: true });

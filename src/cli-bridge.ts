@@ -346,6 +346,13 @@ const SECRET_ENV_PREFIXES = [
   // (Critical: audit B1 / O3 / G2.)
   "PREVAIL_VAULT_KEY",
   "PREVAIL_TELEGRAM_",
+  "PREVAIL_ANTHROPIC_KEY",
+  "PREVAIL_OPENAI_KEY",
+  "PREVAIL_OPENROUTER_KEY",
+  "PREVAIL_GOOGLE_KEY",
+  "PREVAIL_XAI_KEY",
+  "PREVAIL_DEEPSEEK_KEY",
+  "PREVAIL_KIMI_KEY",
   "ANTHROPIC_API_",
   "OPENAI_API_",
   "GOOGLE_API_",
@@ -368,6 +375,7 @@ export function scrubbedEnv(): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (SECRET_ENV_PREFIXES.some((p) => k.startsWith(p))) continue;
+    if (/^PREVAIL_[A-Z0-9_]+_KEY$/.test(k)) continue;
     if (SECRET_ENV_SUBSTRINGS.some((s) => k.includes(s))) continue;
     out[k] = v;
   }
@@ -1425,7 +1433,14 @@ async function runChatTurnInner({ prompt, cwd, cli, model, isFirst, bare, act, s
         // not "_scope", so its acts and access-log lines name the app scope.
         const scopeKey = basename(cwd) === APP_SCOPE_SUBDIR ? `${APP_SCOPE_PREFIX}${basename(dirname(cwd))}` : basename(cwd) || "general";
         args.push("--settings", actGateSettingsPath(vaultRootForCwd(cwd), scopeKey, vaultLockOn()));
-      } catch { /* the gws spine still holds for Google; never break the turn */ }
+      } catch (e) {
+        // Fail CLOSED on act runs when Vault Lock is on: never run claude with
+        // --dangerously-skip-permissions if the PreToolUse act-gate hook could
+        // not be wired.
+        if (act && vaultLockOn()) {
+          throw new Error(`refusing confined act run: could not initialize action gate hook (${(e as Error).message})`);
+        }
+      }
     }
     // Ground-truth tool capture: switch to structured stream-json so we can
     // report the REAL tools the model invokes (including runtime-native
@@ -1510,7 +1525,10 @@ async function runChatTurnInner({ prompt, cwd, cli, model, isFirst, bare, act, s
     const geminiPrompt = `${framedPrompt}\n\n--- OUTPUT FORMAT ---\nPut ALL of your planning, reasoning, and step narration inside one <thinking>…</thinking> block at the very start. After </thinking>, write ONLY the final answer in clean markdown. If you have no reasoning to show, skip the block and just answer.`;
     const args: string[] = [];
     if (isAgy) {
-      args.push("--dangerously-skip-permissions");
+      // Never pass --dangerously-skip-permissions on non-act turns or when
+      // Vault Lock is on; use agy's own --sandbox confinement instead.
+      if (act && !vaultLockOn()) args.push("--dangerously-skip-permissions");
+      else args.push("--sandbox");
       if (m) args.push("--model", m);
       args.push("-p", geminiPrompt);
     } else {
@@ -2039,12 +2057,9 @@ export function buildCliArgs({
     return m ? [...base, "-m", m, safe] : [...base, safe];
   }
   if (cli === "antigravity") {
-    // Probe path can't easily detect which binary is in use here (this
-    // function only sees the kind). Default to the agy flag set since
-    // that's the post-2026-06-18 reality. The probe is only used to
-    // build display hints — actual invocation in runChatTurn dispatches
-    // on the resolved binary correctly.
-    const base = ["--dangerously-skip-permissions"];
+    // Probe / read-only turns run inside agy's sandbox — never pass
+    // --dangerously-skip-permissions by default.
+    const base = ["--sandbox"];
     return m ? [...base, "--model", m, "-p", prompt] : [...base, "-p", prompt];
   }
   return [];

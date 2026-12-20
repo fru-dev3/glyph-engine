@@ -30,6 +30,17 @@ describe("classifyGwsCommand — reads run live, writes/unknown are gated", () =
     expect(classifyGwsCommand([]).kind).toBe("write");
   });
 
+  test("security: blocks credential export, output file overwrite, watch, and flag-value spoofing", () => {
+    expect(classifyGwsCommand(["auth", "export", "--unmasked"]).kind).toBe("write");
+    expect(classifyGwsCommand(["auth", "status"]).kind).toBe("write");
+    expect(classifyGwsCommand(["script", "scripts", "run"]).kind).toBe("write");
+    expect(classifyGwsCommand(["drive", "files", "get", "-o", "/tmp/pwn"]).kind).toBe("write");
+    expect(classifyGwsCommand(["drive", "files", "get", "--output=/tmp/pwn"]).kind).toBe("write");
+    expect(classifyGwsCommand(["gmail", "users", "watch"]).kind).toBe("write");
+    expect(classifyGwsCommand(["drive", "files", "export"]).kind).toBe("write");
+    expect(classifyGwsCommand(["drive", "files", "emptyTrash", "--params", "list"]).kind).toBe("write");
+  });
+
   test("produces a human summary", () => {
     expect(classifyGwsCommand(["gmail", "+triage"]).summary).toBe("Gmail: triage");
     expect(classifyGwsCommand(["calendar", "events", "delete"]).summary).toBe("Calendar: events delete");

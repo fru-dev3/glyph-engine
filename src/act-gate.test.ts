@@ -34,6 +34,13 @@ describe("classifyAct", () => {
     expect(classifyAct("mcp__claude_ai_Canva__export-design")).toBe("gate");
     expect(classifyAct("mcp__claude_ai_Google_Drive__download_file_content")).toBe("gate");
   });
+  test("compound read+write and ambiguous mutation verbs gate", () => {
+    expect(classifyAct("mcp__crm__get_or_create_contact")).toBe("gate");
+    expect(classifyAct("mcp__crm__find_and_delete_record")).toBe("gate");
+    expect(classifyAct("mcp__db__query_sql")).toBe("gate");
+    expect(classifyAct("mcp__zendesk__resolve_ticket")).toBe("gate");
+    expect(classifyAct("mcp__auth__authenticate_user")).toBe("gate");
+  });
   test("summaries are human, not tool-id soup", () => {
     expect(actSummary("mcp__claude_ai_PayPal__create_invoice")).toBe("PayPal: create_invoice");
   });

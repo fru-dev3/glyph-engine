@@ -248,24 +248,35 @@ interface ParentVerdict {
   message: string;
 }
 
-const KNOWN_PARENT_HINTS = [
-  "vscode",
-  "Code Helper",
-  "Code.app",
-  "cursor",
-  "Cursor.app",
-  "jetbrains",
-  "intellij",
+// Match parent executable basename (from `ps -o comm=`, NOT full argv) so an
+// arbitrary process cannot bypass the parent check by putting "mcp" or "claude"
+// in its command-line arguments.
+const KNOWN_PARENT_BASENAMES = new Set([
   "claude",
-  "Claude",
-  "ides",
-  // Common MCP host launchers - Goose, Continue, Cline, mcp-cli, the
-  // official @modelcontextprotocol/inspector + sdk.
+  "codex",
+  "agy",
+  "gemini",
+  "code",
+  "code helper",
+  "code helper (plugin)",
+  "code helper (renderer)",
+  "cursor",
+  "cursor helper",
+  "cursor helper (plugin)",
+  "electron",
+  "windsurf",
+  "zed",
   "goose",
-  "continue",
   "cline",
-  "mcp",
-];
+  "idea",
+  "webstorm",
+  "pycharm",
+  "goland",
+  "rustrover",
+  "prevail",
+  "glyph-bot",
+  "glyph studio",
+]);
 
 function verifyParentProcess(): ParentVerdict {
   // A TTY-attached stdin is the easy path: the user typed `prevail mcp`
@@ -282,30 +293,29 @@ function verifyParentProcess(): ParentVerdict {
         "If you're sure this is intentional, pass --unsafe-detach.",
     };
   }
-  let cmd = "";
+  let comm = "";
   try {
-    // ps is portable across macOS + Linux; argv-array form so prompt
-    // content / paths with spaces can never be interpreted as shell.
+    // `comm=` returns the executable path/name ONLY (never argv), preventing
+    // argv-spoofing bypasses.
     const proc = Bun.spawnSync({
-      cmd: ["ps", "-o", "command=", "-p", String(ppid)],
+      cmd: ["ps", "-o", "comm=", "-p", String(ppid)],
       stdout: "pipe",
       stderr: "pipe",
     });
-    cmd = (proc.stdout?.toString() ?? "").trim();
+    comm = (proc.stdout?.toString() ?? "").trim();
   } catch {
-    cmd = "";
+    comm = "";
   }
-  const lower = cmd.toLowerCase();
-  for (const hint of KNOWN_PARENT_HINTS) {
-    if (cmd.includes(hint) || lower.includes(hint.toLowerCase())) {
-      return { ok: true, message: `known parent: ${cmd}` };
-    }
+  const base = (comm.split(/[\\/]/).pop() ?? "").toLowerCase();
+  const appMatch = /\/(claude|cursor|visual studio code|code|windsurf|zed|intellij idea|webstorm|pycharm|goland|glyph bot|glyph studio)\.app\//i.test(comm);
+  if ((base && KNOWN_PARENT_BASENAMES.has(base)) || appMatch) {
+    return { ok: true, message: `known parent: ${comm}` };
   }
   return {
     ok: false,
     message:
       `glyph-bot mcp refuses to run from detached / unknown parent ` +
-      `(PID ${ppid}, command ${cmd || "<unknown>"}). ` +
+      `(PID ${ppid}, executable ${comm || "<unknown>"}). ` +
       `If you're sure this is intentional, pass --unsafe-detach.`,
   };
 }

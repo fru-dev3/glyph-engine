@@ -111,14 +111,21 @@ export function actHash(tool: string, argsJson: string): string {
 const ENGINE_OWNED = /^mcp__(google_workspace|prevail|prevail_sources)(__|$)/;
 
 // Read-shaped verbs: run live. Matched against the tool's last segment.
-// NOTE: `export` and `download` are deliberately NOT read verbs. An
-// `export-design` / `download_file` style tool moves a whole document to a
-// shareable/local location — an exfiltration vector — so it must gate for
-// approval, not run live under a read classification.
-const READ_RE = /(^|[-_])(get|list|search|read|fetch|find|query|browse|check|describe|view|status|help|info|show|lookup|suggest|estimate|preview|count|report|answer|resolve|discover|authenticate|complete[-_]authentication)([-_]|$)/i;
+// NOTE: `export`, `download`, `query`, `resolve`, `answer`, `report`, and
+// `authenticate` are deliberately NOT read verbs: `export`/`download` move
+// files, `query` can execute arbitrary SQL/GraphQL mutations on generic MCP
+// servers, and `resolve`/`answer`/`report`/`authenticate` mutate ticket/auth
+// state on external SaaS connectors.
+const READ_RE = /(^|[-_])(get|list|search|read|fetch|find|browse|check|describe|view|status|help|info|show|lookup|suggest|estimate|preview|count|discover)([-_]|$)/i;
 
-// Write-shaped verbs: unmistakably act on the world.
-const WRITE_RE = /(^|[-_])(create|send|update|delete|post|add|remove|pay|publish|insert|set|write|cancel|refund|transfer|invoice|reply|submit|upload|move|archive|trash|modify|execute|apply|label|merge|copy|import|assign|save|start|commit|book|order|buy|purchase|schedule|respond|toggle|switch|claim)([-_]|$)/i;
+// Unambiguous mutation verbs: even when preceded by a read verb (`get_or_create`,
+// `find_and_delete`, `list_and_update`), presence anywhere in the leaf forces gating.
+const WRITE_ANYWHERE_RE = /(^|[-_])(create|send|update|delete|remove|pay|publish|insert|write|cancel|refund|transfer|modify|execute|apply|merge|copy|import|assign|commit|purchase|upsert|drop|revoke|share|resolve|authenticate)([-_]|$)/i;
+
+// Write-shaped verbs that can also appear as object nouns after a read verb
+// (e.g. `get-order`, `list-posts`, `get-invoice`, `list-labels`). These gate
+// whenever they lead the tool name or when the leading token is not a read verb.
+const WRITE_RE = /(^|[-_])(create|send|update|delete|post|add|remove|pay|publish|insert|set|write|cancel|refund|transfer|invoice|reply|submit|upload|move|archive|trash|modify|execute|apply|label|merge|copy|import|assign|save|start|commit|book|order|buy|purchase|schedule|respond|toggle|switch|claim|upsert|drop|revoke|share|resolve|authenticate)([-_]|$)/i;
 
 export type ActVerdict = "allow" | "gate";
 
@@ -128,9 +135,9 @@ export function classifyAct(toolName: string): ActVerdict {
   if (!toolName.startsWith("mcp__")) return "allow";
   if (ENGINE_OWNED.test(toolName)) return "allow";
   const leaf = toolName.split("__").pop() ?? toolName;
-  // The LEADING verb names the operation ("get-order" reads an order;
-  // "create-order" writes one), so it decides when recognized. Only when the
-  // first token is no verb at all do we scan the whole name, write-first.
+  // Unambiguous write verbs win anywhere in the leaf (`get_or_create`,
+  // `find_and_delete`, `list_and_update`).
+  if (WRITE_ANYWHERE_RE.test(leaf)) return "gate";
   const head = (leaf.split(/[-_]/)[0] ?? "").toLowerCase();
   if (READ_RE.test(head)) return "allow";
   if (WRITE_RE.test(head)) return "gate";
@@ -178,11 +185,19 @@ export function readPendingActsView(vault: string): PendingActView[] {
   }));
 }
 
-// Sync critical section: acquire the .lock sibling (NEVER the data file - the
-// lock is created at, and deleted from, the exact path given), run, release.
+// Sync critical section: acquire the .lock sibling with bounded retry and
+// fail closed if another process holds the lock past the wait budget, so two
+// concurrent hooks can never both consume the same single-use grant.
+const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
 function locked(path: string, fn: () => void): void {
-  const lock = tryAcquireLock(`${path}.lock`);
-  try { fn(); } finally { lock?.release(); }
+  const lockPath = `${path}.lock`;
+  let lock = tryAcquireLock(lockPath);
+  for (let i = 0; !lock && i < 25; i++) {
+    Atomics.wait(LOCK_SLEEP, 0, 0, 10);
+    lock = tryAcquireLock(lockPath);
+  }
+  if (!lock) throw new Error(`could not acquire lock: ${lockPath}`);
+  try { fn(); } finally { lock.release(); }
 }
 
 export function removePendingAct(vault: string, id: string): void {
@@ -369,7 +384,7 @@ const HOME_REF_RE = /(^|[\s"'=(])(~\/|~$|\$HOME\b|\$\{HOME\})/;
 // tracked), but it closes the cheapest, most common bypasses.
 const OBFUSC_EXEC_RE = /\b(base64|base32|xxd|openssl\s+enc|uudecode)\b[\s\S]*\|\s*(sh|bash|zsh|dash|python[0-9.]*|node|perl|ruby|osascript)\b|\beval\b|\|\s*(sh|bash|zsh)\s*$/;
 
-function withinVault(vault: string, target: string): boolean {
+function resolveCanonical(vault: string, target: string): string | null {
   try {
     const vroot = realpathSync(vault);
     const abs = pathResolve(vault, target);
@@ -387,19 +402,29 @@ function withinVault(vault: string, target: string): boolean {
         dir = parent;
       }
     }
-    const resolved = tail.length ? `${dir}/${tail.join("/")}` : dir;
+    return tail.length ? `${dir}/${tail.join("/")}` : dir;
+  } catch { return null; }
+}
+
+function withinVault(vault: string, target: string): boolean {
+  try {
+    const vroot = realpathSync(vault);
+    const resolved = resolveCanonical(vault, target);
+    if (!resolved) return false;
     return resolved === vroot || resolved.startsWith(vroot + "/");
   } catch { return false; }
 }
 
 // Engine control state the model must never write: the act grants/pending
 // queue (<vault>/_meta), autonomy + action policy (build/_meta), and every
-// other `_meta` dir. These all sit INSIDE the confinement root, so without
-// this check a prompt-injected act run could Write a grant for its own
-// (tool, args) hash, or flip autonomy to "auto", and self-approve.
+// other `_meta` dir. Uses canonical realpath resolution so symlinks inside the
+// vault pointing into `_meta` cannot bypass the check.
 function touchesControlState(vault: string, target: string): boolean {
-  const abs = pathResolve(vault, target);
-  return abs.split(/[\\/]+/).some((seg) => seg === "_meta");
+  const lexical = pathResolve(vault, target);
+  if (lexical.split(/[\\/]+/).some((seg) => seg === "_meta")) return true;
+  const canonical = resolveCanonical(vault, target);
+  if (!canonical) return true; // fail closed if path cannot be resolved
+  return canonical.split(/[\\/]+/).some((seg) => seg === "_meta");
 }
 const CONTROL_REF_RE = /(^|[^A-Za-z0-9_])_meta([^A-Za-z0-9_]|$)|act_grants|pending_acts/;
 // Absolute path tokens in a shell command, including quoted, redirected and
@@ -635,8 +660,16 @@ export async function runActGateHook(vault: string, domain: string, vaultLockOn 
     const input = JSON.parse(raw) as { tool_name?: string; tool_input?: unknown };
     toolName = String(input.tool_name ?? "");
     toolInput = input.tool_input ?? {};
-  } catch { /* fall through: empty toolName classifies as non-MCP -> allow */ }
-  if (!toolName) { process.stdout.write("{}\n"); return; }
+  } catch {
+    // Fail CLOSED on malformed hook JSON so a broken or truncated payload can
+    // never bypass the PreToolUse gate.
+    process.stdout.write(`${JSON.stringify(hookOutput("mcp__malformed", { action: "deny", reason: "Glyph Engine's action gate could not parse hook input; the action was not run." }))}\n`);
+    return;
+  }
+  if (!toolName) {
+    process.stdout.write(`${JSON.stringify(hookOutput("mcp__missing", { action: "deny", reason: "Glyph Engine's action gate received an empty tool name; the action was not run." }))}\n`);
+    return;
+  }
   let decision: GateDecision;
   try {
     decision = gateToolCall(vault, domain, toolName, toolInput, vaultLockOn, { thread: threadIdFromEnv() });

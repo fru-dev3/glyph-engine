@@ -106,7 +106,7 @@ describe("buildCliArgs", () => {
   });
 
   describe("antigravity (agy)", () => {
-    test("includes --dangerously-skip-permissions so vault dirs work", () => {
+    test("uses --sandbox by default and never --dangerously-skip-permissions", () => {
       const args = buildCliArgs({
         cli: "antigravity",
         prompt: PROMPT,
@@ -114,7 +114,8 @@ describe("buildCliArgs", () => {
         isFirst: true,
         manual: null,
       });
-      expect(args).toContain("--dangerously-skip-permissions");
+      expect(args).toContain("--sandbox");
+      expect(args).not.toContain("--dangerously-skip-permissions");
     });
 
     test("passes --model when set, then -p prompt", () => {

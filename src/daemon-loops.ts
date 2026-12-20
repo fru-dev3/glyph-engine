@@ -434,13 +434,23 @@ export async function watchFingerprint(w: LoopWatch, cwd: string, deps: WatchDep
       return sha256(listFiles(p).join("\n"));
     }
     case "command": {
+      if (process.env.PREVAIL_ALLOW_VAULT_SHELL !== "1") {
+        throw new Error("refused: command watch is disabled (set PREVAIL_ALLOW_VAULT_SHELL=1 to allow vault-driven shell commands)");
+      }
       const r = spawnSync("/bin/sh", ["-c", target], { cwd, encoding: "utf8", timeout: WATCH_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024 });
       if (r.error) throw r.error;
       if (r.status !== 0) throw new Error(`command exited ${r.status}: ${(r.stderr || "").trim().slice(0, 160)}`);
       return sha256(tracked(r.stdout, w.track));
     }
     case "http": {
-      const res = await (deps.fetch ?? fetch)(target, { method: "GET", signal: AbortSignal.timeout(WATCH_TIMEOUT_MS) });
+      const { fetchGuarded, isUnsafeRemoteUrl } = await import("./runners.ts");
+      if (!deps.fetch) {
+        if (isUnsafeRemoteUrl(target)) throw new Error(`refused unsafe http watch url (SSRF guard): ${target.slice(0, 80)}`);
+        const res = await fetchGuarded(target, { method: "GET", signal: AbortSignal.timeout(WATCH_TIMEOUT_MS) });
+        if (!res.ok) { await res.body?.cancel().catch(() => {}); throw new Error(`HTTP ${res.status}`); }
+        return sha256(tracked(await res.text(), w.track));
+      }
+      const res = await deps.fetch(target, { method: "GET", signal: AbortSignal.timeout(WATCH_TIMEOUT_MS) });
       if (!res.ok) { await res.body?.cancel().catch(() => {}); throw new Error(`HTTP ${res.status}`); }
       return sha256(tracked(await res.text(), w.track));
     }

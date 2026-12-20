@@ -143,6 +143,14 @@ export async function runSkillCli(
   opts: SkillRunOpts = {},
 ): Promise<SkillRunResult> {
   const started = Date.now();
+  if (process.env.PREVAIL_ALLOW_VAULT_SHELL !== "1") {
+    return {
+      ok: false,
+      message: `cli skill "${skill.id}" refused — vault shell is disabled (set PREVAIL_ALLOW_VAULT_SHELL=1 to allow vault-driven shell skills)`,
+      outputsWritten: [],
+      durationMs: 0,
+    };
+  }
   const commandTpl = typeof skill.extra?.command === "string" ? skill.extra.command : "";
   if (!commandTpl) {
     return { ok: false, message: `cli skill "${skill.id}" is missing a command: field`, outputsWritten: [], durationMs: 0 };
@@ -540,24 +548,52 @@ export async function runSkillMcp(
 // attacker-controlled public host to `http://169.254.169.254/…` (cloud
 // metadata) or a private address — the initial-URL check alone can't see that
 // (B8/O8 follow-up). We cap at 5 hops and re-validate each Location.
+function stripCrossOriginAuthHeaders(init: RequestInit): RequestInit {
+  if (!init.headers) return init;
+  const h = new Headers(init.headers);
+  for (const name of ["authorization", "proxy-authorization", "cookie", "x-api-key"]) {
+    h.delete(name);
+  }
+  return { ...init, headers: h };
+}
+
 export async function fetchGuarded(
   url: string,
   init: RequestInit,
   maxHops = 5,
 ): Promise<Response> {
+  if (isUnsafeRemoteUrl(url)) {
+    throw new Error(`refusing unsafe url (SSRF guard): ${url.slice(0, 60)}`);
+  }
   let current = url;
+  let currentInit = init;
+  const startOrigin = new URL(url).origin;
   for (let hop = 0; hop <= maxHops; hop++) {
-    const res = await fetch(current, { ...init, redirect: "manual" });
+    const res = await fetch(current, { ...currentInit, redirect: "manual" });
     if (res.status < 300 || res.status >= 400) return res;
     const loc = res.headers.get("location");
     if (!loc) return res;
+    await res.body?.cancel().catch(() => {});
     const next = new URL(loc, current).toString();
     if (isUnsafeRemoteUrl(next)) {
       throw new Error(`refusing unsafe redirect (SSRF guard): ${next.slice(0, 60)}`);
     }
+    if (new URL(next).origin !== startOrigin) {
+      currentInit = stripCrossOriginAuthHeaders(currentInit);
+    }
     current = next;
   }
   throw new Error("too many redirects");
+}
+
+function isUnsafeIpv4Octets(a: number, b: number): boolean {
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale
+  if (a >= 224) return true; // multicast / reserved
+  return false;
 }
 
 export function isUnsafeRemoteUrl(raw: string): boolean {
@@ -571,20 +607,29 @@ export function isUnsafeRemoteUrl(raw: string): boolean {
   // bypasses dotted-quad checks (e.g. 2130706433 or 0x7f000001 == 127.0.0.1).
   if (!h.includes(".") && !h.includes(":") && /^(0x)?[0-9a-f]+$/.test(h)) return true;
   if (h === "localhost" || h.endsWith(".localhost")) return true;
-  // IPv4 loopback / private / link-local / unspecified / CGNAT (100.64.0.0/10).
-  if (h === "0.0.0.0" || /^0\./.test(h)) return true;
-  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return true;
-  if (/^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(h)) return true;
-  if (/^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\./.test(h)) return true;
-  // IPv6 loopback / unspecified / ULA (fc00::/7) / link-local (fe80::/10).
+  // Dotted-quad IPv4 (including octal/hex octet variants).
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (v4) {
+    const a = Number(v4[1]), b = Number(v4[2]);
+    if (isUnsafeIpv4Octets(a, b)) return true;
+  }
+  // IPv6 loopback / unspecified / ULA (fc00::/7) / link-local (fe80::/10) / NAT64 (64:ff9b::/96).
   if (h === "::1" || h === "::") return true;
   if (/^f[cd][0-9a-f]{0,2}:/.test(h)) return true;
   if (/^fe[89ab][0-9a-f]:/.test(h)) return true;
-  // IPv4-mapped IPv6 (::ffff:127.0.0.1 / ::ffff:7f00:1) pointing at a private v4.
-  if (h.includes("::ffff:")) {
-    const tail = h.split("::ffff:")[1] ?? "";
-    if (/^(0\.|127\.|10\.|192\.168\.|169\.254\.)/.test(tail)) return true;
-    if (/^7f[0-9a-f]{0,6}/.test(tail.replace(/:/g, ""))) return true;
+  if (/^64:ff9b:/.test(h)) return true;
+  // IPv4-mapped IPv6 (e.g. ::ffff:169.254.169.254, ::ffff:a9fe:a9fe,
+  // 0:0:0:0:0:ffff:7f00:1) — decode ALL representations back to IPv4 octets.
+  if (/(^|:)ffff:/i.test(h)) {
+    const tail = h.split(/ffff:/i).pop() ?? "";
+    const dm = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(tail);
+    if (dm) return isUnsafeIpv4Octets(Number(dm[1]), Number(dm[2]));
+    const hm = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+    if (hm) {
+      const hi = parseInt(hm[1]!, 16);
+      return isUnsafeIpv4Octets((hi >> 8) & 0xff, hi & 0xff);
+    }
+    return true; // fail closed on unparseable IPv4-mapped IPv6
   }
   return false;
 }

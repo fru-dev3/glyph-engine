@@ -50,6 +50,11 @@ describe("scoped MCP endpoints", () => {
     expect((await rpc("orchard", domainToken(SECRET, "ledger"), call("read_state", {}))).status).toBe(401);
     expect((await rpc("orchard", domainToken(SECRET, "general"), call("read_state", {}))).status).toBe(401);
     expect((await rpc("nowhere", domainToken(SECRET, "nowhere"), call("read_state", {}))).status).toBe(404);
+    expect((await rpc("nowhere", null, call("read_state", {}))).status).toBe(401);
+    const crossSite = await handle(new Request("http://hub/domains/orchard", { method: "POST", headers: { origin: "https://evil.example", authorization: `Bearer ${domainToken(SECRET, "orchard")}` }, body: "{}" }));
+    expect(crossSite.status).toBe(403);
+    const hugeBatch = Array.from({ length: 25 }, (_, i) => ({ jsonrpc: "2.0", id: i, method: "ping" }));
+    expect((await rpc("orchard", domainToken(SECRET, "orchard"), hugeBatch)).status).toBe(400);
     const get = await handle(new Request("http://hub/domains/orchard", { headers: { authorization: `Bearer ${domainToken(SECRET, "orchard")}` } }));
     expect(get.status).toBe(405);
   });

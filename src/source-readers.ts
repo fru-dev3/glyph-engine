@@ -15,6 +15,7 @@
 import { existsSync, lstatSync, openSync, readSync, closeSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join, resolve, sep } from "node:path";
+import { isUnsafeRemoteUrl } from "./runners.ts";
 
 // ── Folder ───────────────────────────────────────────────────────────────────
 
@@ -136,21 +137,56 @@ export function parseDbLocation(raw: string): { engine: DbEngine; location: stri
 }
 
 /** The one statement a database source runs, or why it is refused. Only a
- *  single SELECT or WITH ... SELECT, no comments, no write words. The
- *  connection is read-only as well; this is the second lock. */
+ *  single SELECT or WITH ... SELECT, no comments, no dollar-quoting, no write
+ *  words. The connection is read-only as well; this is the second lock. */
 export function checkSelect(sql: string): { sql: string } | { error: string } {
   let s = String(sql ?? "").trim().replace(/;\s*$/, "");
   if (!s) return { error: "give a SELECT statement" };
   if (s.length > 4000) return { error: "the statement is too long" };
-  if (/--|\/\*|\*\//.test(s)) return { error: "comments are not allowed in a query" };
-  // Words inside string literals do not count; everything else must be read words.
-  const bare = s.replace(/'(?:[^']|'')*'/g, "''").replace(/"(?:[^"]|"")*"/g, '""');
-  if (bare.includes(";")) return { error: "one statement only" };
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(s)) return { error: "control characters are not allowed in a query" };
+
+  // Single-pass SQL lexer: separates plain '...' / "..." literals from SQL
+  // code while rejecting comments (--, /* */), Postgres dollar-quoting
+  // ($$...$$, $tag$...$tag$), escape strings (E'...'), and semicolons.
+  let bare = "";
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i]!;
+    const next = s[i + 1] ?? "";
+    if (ch === "-" && next === "-") return { error: "comments are not allowed in a query" };
+    if (ch === "/" && next === "*") return { error: "comments are not allowed in a query" };
+    if (ch === "*" && next === "/") return { error: "comments are not allowed in a query" };
+    if (ch === "$") return { error: "dollar-quoted strings and parameters are not allowed in a query" };
+    if (ch === ";") return { error: "one statement only" };
+    if ((ch === "E" || ch === "e") && next === "'" && (i === 0 || !/[A-Za-z0-9_$]/.test(s[i - 1]!))) {
+      return { error: "escape strings are not allowed in a query" };
+    }
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      i++;
+      let closed = false;
+      while (i < s.length) {
+        if (q === "'" && s[i] === "\\") return { error: "backslash escapes are not allowed in string literals" };
+        if (s[i] === q) {
+          if (s[i + 1] === q) { i += 2; continue; }
+          i++;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) return { error: "unterminated string literal" };
+      bare += q === "'" ? "''" : '""';
+      continue;
+    }
+    bare += ch;
+    i++;
+  }
+
   if (!/^(select|with)\b/i.test(bare)) return { error: "only SELECT statements are allowed" };
-  // Write words (a WITH can lead into INSERT, UPDATE or DELETE), then the
-  // functions that reach the server's files or other sessions.
-  const bad = /\b(insert|update|delete|merge|upsert|drop|alter|create|truncate|grant|revoke|attach|detach|pragma|vacuum|reindex|copy|execute|into)\b/i.exec(bare)
-    ?? /\b(pg_\w*file|pg_ls_\w+|lo_\w+|dblink\w*|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|set_config|pg_sleep\w*|nextval|setval|load_extension|readfile|writefile)\s*\(/i.exec(bare);
+  // Write / transaction-control / file / admin words and functions.
+  const bad = /\b(insert|update|delete|merge|upsert|drop|alter|create|truncate|grant|revoke|attach|detach|pragma|vacuum|reindex|copy|execute|into|commit|rollback|begin|savepoint|set|reset|do|call|prepare|deallocate|listen|notify|unlisten|load|lock|discard|cluster|refresh)\b/i.exec(bare)
+    ?? /\b(pg_\w*file|pg_ls_\w+|lo_\w+|dblink\w*|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|set_config|pg_sleep\w*|nextval|setval|load_extension|readfile|writefile|query_to_xml)\s*\(/i.exec(bare);
   if (bad) return { error: `"${bad[1]}" is not allowed; read-only SELECT only` };
   s = s.replace(/\s+/g, " ");
   return { sql: s };
@@ -178,7 +214,9 @@ async function postgresQuery(url: string, password: string | undefined, sql: str
   try {
     const rows = await db.begin("read only", async (tx) => {
       await tx.unsafe(`SET LOCAL statement_timeout = ${DB_TIMEOUT_MS}`);
-      return tx.unsafe(`SELECT * FROM (${sql}) AS q LIMIT ${cap + 1}`);
+      // Extended query protocol (`[]` params) enforces single-statement
+      // execution at the Postgres wire level, in addition to checkSelect().
+      return tx.unsafe(`SELECT * FROM (${sql}) AS q LIMIT ${cap + 1}`, []);
     }) as Record<string, unknown>[];
     const columns = rows[0] ? Object.keys(rows[0]) : [];
     return { columns, rows: rows.slice(0, cap).map((r) => columns.map((c) => r[c])), truncated: rows.length > cap };
@@ -218,12 +256,52 @@ const decode = (s: string) => s.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").rep
 
 const looksLikeFeed = (type: string, body: string) => /(rss|atom)\+xml|application\/xml|text\/xml/i.test(type) || /^\s*(<\?xml[^>]*>\s*)?<(rss|feed)\b/i.test(body);
 
+/** Manual redirect loop validating every hop before fetching (blocks SSRF
+ *  redirects to private/metadata IPs or off-host redirects). */
+async function fetchManualHops(
+  startUrl: string,
+  f: Fetch,
+  init: RequestInit,
+  validate: (u: URL) => void,
+  maxHops = 5,
+): Promise<{ res: Response; finalUrl: URL }> {
+  let cur = new URL(startUrl);
+  validate(cur);
+  for (let hop = 0; hop <= maxHops; hop++) {
+    const res = await f(cur.href, { ...init, redirect: "manual" });
+    if (res.status < 300 || res.status >= 400) return { res, finalUrl: cur };
+    const loc = res.headers.get("location");
+    if (!loc) return { res, finalUrl: cur };
+    await res.body?.cancel().catch(() => {});
+    const next = new URL(loc, cur);
+    validate(next);
+    cur = next;
+  }
+  throw new Error("too many redirects");
+}
+
+function isAllowedWebUrl(u: URL, hosts?: string[]): boolean {
+  const isLocal = u.protocol === "http:" && ["localhost", "127.0.0.1"].includes(u.hostname);
+  if (hosts) {
+    if (!hosts.includes(u.host.toLowerCase())) return false;
+    if (isLocal) return true;
+    return !isUnsafeRemoteUrl(u.href);
+  }
+  if (isLocal) return true;
+  return !isUnsafeRemoteUrl(u.href);
+}
+
 /** A page's title, whether it is a feed, the feed it links, and an MCP
  *  endpoint it advertises (a line like "MCP: https://host/mcp"). */
 export async function probePage(url: string, opts: { fetch?: Fetch; timeoutMs?: number } = {}): Promise<PageProbe> {
   const f = opts.fetch ?? fetch;
   try {
-    const r = await f(url, { method: "GET", headers: { accept: "text/html, application/rss+xml, application/atom+xml, */*" }, redirect: "follow", signal: AbortSignal.timeout(opts.timeoutMs ?? 10_000) });
+    const { res: r, finalUrl } = await fetchManualHops(
+      url,
+      f,
+      { method: "GET", headers: { accept: "text/html, application/rss+xml, application/atom+xml, */*" }, signal: AbortSignal.timeout(opts.timeoutMs ?? 10_000) },
+      (u) => { if (!isAllowedWebUrl(u)) throw new Error(`unsafe url: ${u.host}`); },
+    );
     const type = r.headers.get("content-type") ?? "";
     const body = r.ok ? (await r.text()).slice(0, PAGE_CAP) : "";
     if (!r.ok) await r.body?.cancel().catch(() => {});
@@ -238,7 +316,7 @@ export async function probePage(url: string, opts: { fetch?: Fetch; timeoutMs?: 
     if (t) out.title = decode(t).replace(/\s+/g, " ").slice(0, 120);
     const link = /<link\b[^>]*type=["']application\/(?:rss|atom)\+xml["'][^>]*>/i.exec(body)?.[0];
     const href = link ? /href=["']([^"']+)["']/i.exec(link)?.[1] : undefined;
-    if (href) { try { out.feed = new URL(decode(href), url).href; } catch { /* bad href */ } }
+    if (href) { try { out.feed = new URL(decode(href), finalUrl.href).href; } catch { /* bad href */ } }
     const mcp = /\bMCP\b[^\n<]{0,40}?(https:\/\/[^\s"'<>)]+\/mcp)\b/i.exec(body)?.[1];
     if (mcp) out.mcp = mcp;
     return out;
@@ -274,11 +352,37 @@ export async function readWeb(url: string, hosts: string[], opts: { fetch?: Fetc
   const cap = opts.cap ?? FILE_CAP;
   let u: URL;
   try { u = new URL(url); } catch { throw new Error(`not a URL: ${url}`); }
-  if (u.protocol !== "https:" && !(u.protocol === "http:" && ["localhost", "127.0.0.1"].includes(u.hostname))) throw new Error("https only");
-  if (!hosts.includes(u.host.toLowerCase())) throw new Error(`${u.host} is not this source's site`);
-  const r = await f(u.href, { method: "GET", headers: { accept: "text/html, text/plain, application/json, application/rss+xml, application/atom+xml, */*" }, redirect: "follow", signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(opts.timeoutMs ?? 10_000)]) : AbortSignal.timeout(opts.timeoutMs ?? 10_000) });
-  const final = (() => { try { return new URL(r.url || u.href); } catch { return u; } })();
-  if (!hosts.includes(final.host.toLowerCase())) { await r.body?.cancel().catch(() => {}); throw new Error(`redirected off the source's site to ${final.host}`); }
+  const normalizedHosts = hosts.map((h) => h.toLowerCase());
+  const validateHop = (cand: URL, isRedirect: boolean) => {
+    const isLocal = cand.protocol === "http:" && ["localhost", "127.0.0.1"].includes(cand.hostname);
+    if (cand.protocol !== "https:" && !isLocal) throw new Error("https only");
+    if (!normalizedHosts.includes(cand.host.toLowerCase())) {
+      throw new Error(isRedirect ? `redirected off the source's site to ${cand.host}` : `${cand.host} is not this source's site`);
+    }
+    if (!isLocal && isUnsafeRemoteUrl(cand.href)) throw new Error(`unsafe remote host: ${cand.host}`);
+  };
+  validateHop(u, false);
+  const sig = opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(opts.timeoutMs ?? 10_000)]) : AbortSignal.timeout(opts.timeoutMs ?? 10_000);
+  let cur = u;
+  let r: Response | null = null;
+  for (let hop = 0; hop <= 5; hop++) {
+    const res = await f(cur.href, { method: "GET", headers: { accept: "text/html, text/plain, application/json, application/rss+xml, application/atom+xml, */*" }, redirect: "manual", signal: sig });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      if (loc) {
+        await res.body?.cancel().catch(() => {});
+        const next = new URL(loc, cur);
+        validateHop(next, true);
+        cur = next;
+        continue;
+      }
+    }
+    r = res;
+    break;
+  }
+  if (!r) throw new Error("too many redirects");
+  const final = (() => { try { return new URL(r.url || cur.href); } catch { return cur; } })();
+  if (!normalizedHosts.includes(final.host.toLowerCase())) { await r.body?.cancel().catch(() => {}); throw new Error(`redirected off the source's site to ${final.host}`); }
   if (!r.ok) { await r.body?.cancel().catch(() => {}); throw new Error(`HTTP ${r.status}`); }
   const type = r.headers.get("content-type") ?? "";
   const body = (await r.text()).slice(0, PAGE_CAP);

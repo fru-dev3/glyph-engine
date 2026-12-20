@@ -203,7 +203,14 @@ export function dataRoot(vaultPath: string): string {
 //   2. v3:     <vault>/domains/<d>
 //   3. legacy: <vault>/<d>  (also the write target for a not-yet-created domain)
 // dataRoot() collapses (1) and (2) into one check when no data/ dir exists.
+function assertSafeDomainSegment(domain: string): void {
+  if (!domain || domain === "." || domain === ".." || /[\\/\0]/.test(domain) || domain.includes("..")) {
+    throw new Error(`invalid domain name: ${JSON.stringify(domain)}`);
+  }
+}
+
 export function resolveDomainDir(vaultPath: string, domain: string): string {
+  assertSafeDomainSegment(domain);
   // App-scope keys (`_app-<id>`) belong with the app, not among domains. Route
   // them to data/apps/<id>/_scope so no data/domains/_app-<id> shadow appears.
   const scopeId = appScopeId(domain);
@@ -225,6 +232,7 @@ export function resolveDomainDir(vaultPath: string, domain: string): string {
 // Where a NEW domain should be created: the canonical home under the effective
 // content root (data/domains once migrated, else domains/).
 export function newDomainDir(vaultPath: string, domain: string): string {
+  assertSafeDomainSegment(domain);
   // Same app-scope rerouting as resolveDomainDir: a brand-new `_app-<id>` scope
   // is created under data/apps/<id>/_scope, never data/domains/.
   const scopeId = appScopeId(domain);

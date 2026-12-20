@@ -44,30 +44,39 @@ function enginePath(): string {
   return process.env.PREVAIL_BIN || "prevail";
 }
 
+function xmlEscape(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
 function buildPlist(label: string, program: string, flag: string, vault: string, logOut: string, env?: Record<string, string>, runAtLoad = true): string {
   // launchd starts agents with a bare PATH, so the loops found no claude or codex
   // ("no CLI available to run loops"). Carry the installing shell's PATH.
   env = { ...(process.env.PATH ? { PATH: process.env.PATH } : {}), ...env };
   const envXml = Object.keys(env).length
-    ? `\n  <key>EnvironmentVariables</key>\n  <dict>\n${Object.entries(env).map(([k, v]) => `    <key>${k}</key><string>${v}</string>`).join("\n")}\n  </dict>`
+    ? `\n  <key>EnvironmentVariables</key>\n  <dict>\n${Object.entries(env).map(([k, v]) => `    <key>${xmlEscape(k)}</key><string>${xmlEscape(v)}</string>`).join("\n")}\n  </dict>`
     : "";
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>${label}</string>
+  <key>Label</key><string>${xmlEscape(label)}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${program}</string>
+    <string>${xmlEscape(program)}</string>
     <string>daemon</string>
-    <string>${flag}</string>
+    <string>${xmlEscape(flag)}</string>
     <string>--vault</string>
-    <string>${vault}</string>
+    <string>${xmlEscape(vault)}</string>
   </array>
   <key>RunAtLoad</key><${runAtLoad}/>
   <key>KeepAlive</key><${runAtLoad}/>
-  <key>StandardOutPath</key><string>${logOut}</string>
-  <key>StandardErrorPath</key><string>${logOut}</string>${envXml}
+  <key>StandardOutPath</key><string>${xmlEscape(logOut)}</string>
+  <key>StandardErrorPath</key><string>${xmlEscape(logOut)}</string>${envXml}
 </dict>
 </plist>
 `;

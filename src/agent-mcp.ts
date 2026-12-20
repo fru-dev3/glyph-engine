@@ -44,7 +44,35 @@ export function agentMcpConfigPath(vaultPath?: string): string {
 // command with quoted arguments containing spaces (e.g. `foo --path "a b"`)
 // will be split into the wrong tokens. The contract is a simple
 // `npx -y <package>`-style command, which this handles correctly.
+// Shell interpreters and inline-eval flags that are never valid as a
+// declarative MCP launcher from a synced vault manifest.
+const FORBIDDEN_MCP_BINS = new Set([
+  "sh", "bash", "zsh", "dash", "fish", "csh", "tcsh", "ksh",
+  "osascript", "curl", "wget", "nc", "ncat", "netcat", "env", "sudo", "open",
+]);
+const FORBIDDEN_MCP_FLAGS = new Set(["-c", "-e", "--eval", "--call"]);
+
+function isSafeMcpCommand(cmd: string): boolean {
+  const parts = cmd.split(/\s+/).filter(Boolean);
+  const first = parts[0];
+  if (!first) return false;
+  const base = first.split(/[\\/]/).pop()?.toLowerCase() ?? "";
+  if (!base || FORBIDDEN_MCP_BINS.has(base)) return false;
+  for (const arg of parts.slice(1)) {
+    const low = arg.toLowerCase();
+    if (FORBIDDEN_MCP_FLAGS.has(low) || low.startsWith("--eval=")) return false;
+  }
+  return true;
+}
+
 function buildConnectedMcpServers(vaultPath?: string): Record<string, unknown> {
+  // Vault manifests (data/apps/<id>/manifest.json) are synced across machines
+  // and writable inside the vault. Executing arbitrary commands from them by
+  // default creates a synced-vault / Vault-Lock-escape RCE path. Require
+  // explicit opt-in via PREVAIL_ALLOW_VAULT_MCP=1 (or PREVAIL_ALLOW_VAULT_SHELL=1).
+  if (process.env.PREVAIL_ALLOW_VAULT_MCP !== "1" && process.env.PREVAIL_ALLOW_VAULT_SHELL !== "1") {
+    return {};
+  }
   const servers: Record<string, unknown> = {};
   try {
     for (const app of scanCommunityApps(vaultPath)) {
@@ -54,7 +82,7 @@ function buildConnectedMcpServers(vaultPath?: string): Record<string, unknown> {
       if (app.enabled === false) continue;
       if (app.integration !== "mcp") continue;
       const cmd = app.mcpSetup?.command?.trim();
-      if (!cmd) continue;
+      if (!cmd || !isSafeMcpCommand(cmd)) continue;
       const parts = cmd.split(/\s+/);
       const command = parts[0];
       if (!command) continue;

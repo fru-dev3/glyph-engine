@@ -32,10 +32,33 @@ function makeSkill(id: string, raw: string) {
   return spec;
 }
 
-beforeAll(() => mkdirSync(ROOT, { recursive: true }));
-afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
+const savedVaultShell = process.env.PREVAIL_ALLOW_VAULT_SHELL;
+beforeAll(() => {
+  mkdirSync(ROOT, { recursive: true });
+  process.env.PREVAIL_ALLOW_VAULT_SHELL = "1";
+});
+afterAll(() => {
+  rmSync(ROOT, { recursive: true, force: true });
+  if (savedVaultShell === undefined) delete process.env.PREVAIL_ALLOW_VAULT_SHELL;
+  else process.env.PREVAIL_ALLOW_VAULT_SHELL = savedVaultShell;
+});
 
 describe("pattern runners", () => {
+  test("cli runner is refused by default when PREVAIL_ALLOW_VAULT_SHELL is unset", async () => {
+    delete process.env.PREVAIL_ALLOW_VAULT_SHELL;
+    try {
+      const spec = makeSkill("cli-blocked", [
+        "---", "id: pull", "runner: cli",
+        "command: echo hi",
+        "---", "Pull.",
+      ].join("\n"));
+      const r = await runSkillCli(spec, {}, {});
+      expect(r.ok).toBe(false);
+      expect(r.message).toContain("PREVAIL_ALLOW_VAULT_SHELL=1");
+    } finally {
+      process.env.PREVAIL_ALLOW_VAULT_SHELL = "1";
+    }
+  });
   test("cli runner executes a command, captures output, writes outputs, extracts summary", async () => {
     const spec = makeSkill("cli-app", [
       "---",

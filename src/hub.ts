@@ -136,9 +136,13 @@ async function readBody(req: Request): Promise<unknown> {
 
 export interface HubDeps { vault: string; secret: string; locks: LockStore }
 
+const MAX_BATCH = 20;
+
 /** The whole request handler, separate from Bun.serve so tests call it directly. */
 export function hubHandler(deps: HubDeps): (req: Request) => Promise<Response> {
   return async (req) => {
+    // Reject cross-site browser requests (CSRF / DNS-rebinding defense).
+    if (req.headers.get("origin")) return json({ error: "browser origins not allowed" }, 403);
     const url = new URL(req.url);
     const path = url.pathname.replace(/\/+$/, "");
     if (path === "/health" && req.method === "GET") return json({ ok: true });
@@ -147,9 +151,10 @@ export function hubHandler(deps: HubDeps): (req: Request) => Promise<Response> {
     const dm = /^\/domains\/([a-z0-9][a-z0-9-]{0,63})$/.exec(path);
     if (dm) {
       const domain = dm[1]!;
-      if (domain !== CHIEF_SCOPE && !validScope(deps.vault, domain)) return json({ error: "no such domain" }, 404);
-      // A token opens its own endpoint only (General's opens General's).
+      // Authenticate BEFORE checking domain existence so unauthenticated
+      // callers cannot enumerate which domains exist in the vault.
       if (!token || !sameToken(token, domainToken(deps.secret, domain))) return json({ error: "unauthorized" }, 401);
+      if (domain !== CHIEF_SCOPE && !validScope(deps.vault, domain)) return json({ error: "no such domain" }, 404);
       if (req.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
       let body: unknown;
       try { body = await readBody(req); } catch (e) { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: (e as Error).message } }, 400); }
@@ -166,6 +171,9 @@ export function hubHandler(deps: HubDeps): (req: Request) => Promise<Response> {
         }
       };
       if (Array.isArray(body)) {
+        if (body.length > MAX_BATCH) {
+          return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: `batch too large (max ${MAX_BATCH})` } }, 400);
+        }
         const out = (await Promise.all(body.map(one))).filter(Boolean);
         return out.length ? json(out) : new Response(null, { status: 202 });
       }
@@ -193,8 +201,8 @@ export function hubHandler(deps: HubDeps): (req: Request) => Promise<Response> {
         return json(deps.locks.sync(holder, held, { ttlMs }));
       }
       const domain = typeof b.domain === "string" ? b.domain : "";
-      if (!validScope(deps.vault, domain)) return json({ error: "no such domain" }, 404);
       if (!authorize(deps.secret, token, domain)) return json({ error: "unauthorized" }, 401);
+      if (!validScope(deps.vault, domain)) return json({ error: "no such domain" }, 404);
       if (lm[1] === "acquire") {
         const r = deps.locks.acquire(domain, holder, { pane: typeof b.pane === "string" ? b.pane : undefined, ttlMs });
         return json(r, r.ok ? 200 : 409);

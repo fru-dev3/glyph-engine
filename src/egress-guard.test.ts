@@ -117,6 +117,14 @@ describe("gwsEgress audience classification", () => {
     expect(eg.audience).toBe("external");
     expect(eg.texts.join(" ")).toContain("net worth");
   });
+  test("--json payloads and external gmail attachments are inspected/held", () => {
+    const egJson = gwsEgress(["gmail", "messages", "send", "--json", JSON.stringify({ to: "them@corp.com", body: "salary $185,000" })], SELF);
+    expect(egJson.audience).toBe("external");
+    expect(egJson.texts.join(" ")).toContain("salary");
+    const egAttach = gwsEgress(["gmail", "+send", "--to", "them@corp.com", "--body", "hi", "--attach", "/tmp/secret.pdf"], SELF);
+    expect(egAttach.audience).toBe("external");
+    expect(egAttach.unscannable).toBe(true);
+  });
   test("label/task management stays internal", () => {
     expect(gwsEgress(["gmail", "labels", "create", "--params", "{}"], SELF).audience).toBe("self");
     expect(gwsEgress(["tasks", "+add", "--title", "pay rent $2,400"], SELF).audience).toBe("self");

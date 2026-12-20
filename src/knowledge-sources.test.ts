@@ -101,6 +101,7 @@ test("only one SELECT runs: writes, several statements, comments and file functi
     "DELETE FROM items", "insert into items values (4,'d')", "select 1; drop table items", "PRAGMA writable_schema=1",
     "ATTACH DATABASE '/tmp/x.db' AS x", "WITH x AS (SELECT 1) DELETE FROM items", "select * into t2 from items",
     "select 1 -- hidden", "select /* x */ 1", "select pg_read_file('/etc/passwd')", "select load_extension('x')", "update items set label='x'", "",
+    "select $$ ' $$; COMMIT; DELETE FROM items; -- $$ ' $$", "select $tag$a$tag$", "select E'\\' ; drop table items'",
   ]) expect("error" in checkSelect(bad)).toBe(true);
 });
 
