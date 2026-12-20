@@ -22,7 +22,7 @@
   <b>Like it? <a href="https://github.com/fru-dev3/glyph-engine">Star the repo</a>.</b> It is the best way to help other people find it.
 </p>
 
-Glyph Engine is the engine of the Glyph family. It runs inside [Glyph Studio](https://glyph.fru.dev/studio), the desktop app, and on its own in your terminal. The rest of the family: Glyph Dictate, Glyph Mobile, Glyph Record and Glyph Code. More at [glyph.fru.dev/studio](https://glyph.fru.dev/studio).
+Glyph Engine is the engine of the Glyph family. It runs inside [Glyph Bot](https://glyph.fru.dev/bot), the desktop app, and on its own in your terminal. The rest of the family: Glyph Jot, Glyph Ibis, Glyph Rig and Glyph Native. More at [glyph.fru.dev/bot](https://glyph.fru.dev/bot).
 
 <p align="center">
   <img src="./assets/demo.gif" alt="Glyph Engine cockpit: 20+ life domains, council × framework × lens × web × save × serendipity × auto" width="900"/>
