@@ -10,6 +10,7 @@ The release page on GitHub mirrors the same notes for each tag:
 
 ## Unreleased
 
+- Named agents on the hub. `glyph-bot hub agent add <name> [--read-only]` gives an agent its own key and endpoint (`/agents/<name>`) with tools to list, read, search, write, edit and append vault files, the engine's read tools and its plain ledger writes. Replacing a file needs the hash that was read, the old version is kept in `build/_archive/vault-mcp`, and there is no delete. Every call is one line in `build/_log/vault-access.<host>.jsonl`, without content: `glyph-bot hub log`. `hub agent remove` ends a key at once.
 - Loops can run when something changes. A `watch` block on a loop (`files`, `command`, `http` or a read-only `tool`) takes a fingerprint every N minutes (default 15, minimum 5) with no AI model involved, and runs the loop only when it differs from the last one. `track` compares only the listed JSON fields. The first observation only records; errors back off and never run the loop; a tool that is not a read is refused. Inspired by Rakazo's routine watches.
 
 ## 1.10.20 (2026-11-28)

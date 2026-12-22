@@ -12,6 +12,11 @@
 //
 // Secrets stay machine-local: the hub's secret in ~/.prevail/hub.json, a
 // client's token in ~/.prevail/hub-client.json, both 0600, never the vault.
+// A named agent (OpenBot, Codex, Gemini...) uses POST /agents/<name> instead:
+// its own key, the vault file tools (vault-files.ts), the engine's read tools
+// and its plain ledger writes, and one log line per call. Removing the agent
+// ends its key at once.
+//
 // Every tool call runs through the same dispatcher, act gate, egress guard
 // and approval queue as stdio; nothing here widens what a call may do.
 
@@ -29,7 +34,9 @@ export const DEFAULT_PORT = 7421;
 const MAX_BODY = 1_000_000;
 const DEFAULT_TTL_MS = 10 * 60_000;
 
-export interface HubConfig { secret: string; host: string; port: number }
+/** `id` is random and part of the key, so an agent added again gets a new one. */
+export interface HubAgent { id: string; write: boolean; added: string }
+export interface HubConfig { secret: string; host: string; port: number; agents?: Record<string, HubAgent> }
 
 export const hubConfigPath = () => join(configDir(), "hub.json");
 export const hubClientPath = () => join(configDir(), "hub-client.json");
@@ -39,7 +46,7 @@ export function readHubConfig(): HubConfig | null {
   try {
     const c = JSON.parse(readFileSync(hubConfigPath(), "utf8")) as Partial<HubConfig>;
     if (typeof c.secret !== "string" || c.secret.length < 32) return null;
-    return { secret: c.secret, host: c.host || "127.0.0.1", port: Number(c.port) || DEFAULT_PORT };
+    return { secret: c.secret, host: c.host || "127.0.0.1", port: Number(c.port) || DEFAULT_PORT, ...(c.agents ? { agents: c.agents } : {}) };
   } catch { return null; }
 }
 
@@ -48,13 +55,37 @@ export function initHub(opts: { host?: string; port?: number } = {}): HubConfig 
   const cur = readHubConfig();
   const host = opts.host ?? cur?.host ?? "127.0.0.1";
   if (host === "0.0.0.0" || host === "::" || host === "") throw new Error("bind the hub to localhost or the Tailscale address, never every interface");
-  const c: HubConfig = { secret: cur?.secret ?? randomBytes(32).toString("hex"), host, port: opts.port ?? cur?.port ?? DEFAULT_PORT };
+  const c: HubConfig = { secret: cur?.secret ?? randomBytes(32).toString("hex"), host, port: opts.port ?? cur?.port ?? DEFAULT_PORT, ...(cur?.agents ? { agents: cur.agents } : {}) };
   writeSecretFile(hubConfigPath(), `${JSON.stringify(c, null, 2)}\n`);
   return c;
 }
 
 export function domainToken(secret: string, domain: string): string {
   return `prevail-hub-${createHmac("sha256", secret).update(`domain:${domain}`).digest("hex").slice(0, 48)}`;
+}
+
+const AGENT_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+export function agentToken(secret: string, name: string, agent: HubAgent): string {
+  return `prevail-hub-${createHmac("sha256", secret).update(`agent:${name}:${agent.id}`).digest("hex").slice(0, 48)}`;
+}
+
+/** Add an agent, or change what an existing one may do (its key stays). Null write removes it. */
+export function setAgent(name: string, write: boolean | null): HubConfig {
+  if (!AGENT_NAME.test(name)) throw new Error("agent names are lower case letters, digits and dashes");
+  const c = readHubConfig();
+  if (!c) throw new Error("no hub secret on this machine: run glyph-bot hub init first");
+  const agents = { ...c.agents };
+  if (write === null) {
+    if (!Object.hasOwn(agents, name)) throw new Error(`no agent "${name}"`);
+    delete agents[name];
+  } else {
+    const cur = Object.hasOwn(agents, name) ? agents[name]! : { id: randomBytes(12).toString("hex"), added: new Date().toISOString() };
+    agents[name] = { ...cur, write };
+  }
+  const next = { ...c, agents };
+  writeSecretFile(hubConfigPath(), `${JSON.stringify(next, null, 2)}\n`);
+  return next;
 }
 
 function sameToken(a: string, b: string): boolean {
@@ -134,9 +165,66 @@ async function readBody(req: Request): Promise<unknown> {
   return JSON.parse(text);
 }
 
-export interface HubDeps { vault: string; secret: string; locks: LockStore }
+/** `agents` is asked on every request, so a removed agent is out without a restart. */
+export interface HubDeps { vault: string; secret: string; locks: LockStore; agents?: () => Record<string, HubAgent> }
+
+type Rpc = { jsonrpc: "2.0"; id?: string | number | null; method: string; params?: unknown };
 
 const MAX_BATCH = 20;
+
+/** One JSON-RPC request or a batch, over POST. */
+async function answerRpc(req: Request, run: (r: Rpc) => Promise<unknown>): Promise<Response> {
+  if (req.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
+  let body: unknown;
+  try { body = await readBody(req); } catch (e) { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: (e as Error).message } }, 400); }
+  const one = async (r: unknown) => {
+    const rq = r as Rpc;
+    if (!rq || typeof rq.method !== "string") return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } };
+    try {
+      const result = await run(rq);
+      return rq.id === undefined || rq.id === null ? null : { jsonrpc: "2.0", id: rq.id, result };
+    } catch (e) {
+      return { jsonrpc: "2.0", id: rq.id ?? null, error: { code: -32000, message: (e as Error).message ?? "tool error" } };
+    }
+  };
+  if (Array.isArray(body)) {
+    if (body.length > MAX_BATCH) {
+      return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: `batch too large (max ${MAX_BATCH})` } }, 400);
+    }
+    const out = (await Promise.all(body.map(one))).filter(Boolean);
+    return out.length ? json(out) : new Response(null, { status: 202 });
+  }
+  const out = await one(body);
+  return out ? json(out) : new Response(null, { status: 202 });
+}
+
+/** A named agent's tools: listed and checked against what it may do, and every call logged. */
+async function agentDispatch(vault: string, name: string, agent: HubAgent): Promise<(r: Rpc) => Promise<unknown>> {
+  const { dispatch, mcpTools } = await import("./mcp-server.ts");
+  const f = await import("./vault-files.ts");
+  const tools = f.agentTools(mcpTools(), agent.write);
+  return async (rq) => {
+    if (rq.method !== "tools/call") return dispatch(rq, tools, vault, null);
+    const p = (rq.params ?? {}) as { name?: unknown; arguments?: Record<string, unknown> };
+    const tool = String(p.name ?? "").slice(0, 80);
+    const a = p.arguments ?? {};
+    const started = Date.now();
+    const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+    const line = { ts: started, agent: name, tool, access: f.isWriteTool(tool) ? "write" as const : "read" as const, path: str(a.path), domain: str(a.domain), query: str(a.query) };
+    let result: unknown;
+    try {
+      if (!tools.some((t) => t.name === tool)) throw new Error(`${tool} is not open to ${name}`);
+      result = f.FILE_TOOLS.some((t) => t.name === tool)
+        ? { content: [{ type: "text", text: await f.callFileTool(vault, tool, a) }] }
+        : await dispatch(rq, tools, vault, null);
+    } catch (e) {
+      f.logAccess(vault, { ...line, ok: false, error: (e as Error).message, ms: Date.now() - started });
+      throw e;
+    }
+    f.logAccess(vault, { ...line, ok: true, ms: Date.now() - started });
+    return result;
+  };
+}
 
 /** The whole request handler, separate from Bun.serve so tests call it directly. */
 export function hubHandler(deps: HubDeps): (req: Request) => Promise<Response> {
@@ -148,6 +236,15 @@ export function hubHandler(deps: HubDeps): (req: Request) => Promise<Response> {
     if (path === "/health" && req.method === "GET") return json({ ok: true });
     const token = bearer(req);
 
+    const am = /^\/agents\/([a-z0-9][a-z0-9-]{0,39})$/.exec(path);
+    if (am) {
+      const name = am[1]!;
+      const agents = deps.agents?.() ?? {};
+      const agent = Object.hasOwn(agents, name) ? agents[name] : undefined;
+      if (!token || !agent || !sameToken(token, agentToken(deps.secret, name, agent))) return json({ error: "unauthorized" }, 401);
+      return answerRpc(req, await agentDispatch(deps.vault, name, agent));
+    }
+
     const dm = /^\/domains\/([a-z0-9][a-z0-9-]{0,63})$/.exec(path);
     if (dm) {
       const domain = dm[1]!;
@@ -155,30 +252,9 @@ export function hubHandler(deps: HubDeps): (req: Request) => Promise<Response> {
       // callers cannot enumerate which domains exist in the vault.
       if (!token || !sameToken(token, domainToken(deps.secret, domain))) return json({ error: "unauthorized" }, 401);
       if (domain !== CHIEF_SCOPE && !validScope(deps.vault, domain)) return json({ error: "no such domain" }, 404);
-      if (req.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
-      let body: unknown;
-      try { body = await readBody(req); } catch (e) { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: (e as Error).message } }, 400); }
       const { dispatch, mcpTools } = await import("./mcp-server.ts");
       const tools = mcpTools();
-      const one = async (r: unknown) => {
-        const rq = r as { jsonrpc: "2.0"; id?: string | number | null; method: string; params?: unknown };
-        if (!rq || typeof rq.method !== "string") return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } };
-        try {
-          const result = await dispatch(rq, tools, deps.vault, domain);
-          return rq.id === undefined || rq.id === null ? null : { jsonrpc: "2.0", id: rq.id, result };
-        } catch (e) {
-          return { jsonrpc: "2.0", id: rq.id ?? null, error: { code: -32000, message: (e as Error).message ?? "tool error" } };
-        }
-      };
-      if (Array.isArray(body)) {
-        if (body.length > MAX_BATCH) {
-          return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: `batch too large (max ${MAX_BATCH})` } }, 400);
-        }
-        const out = (await Promise.all(body.map(one))).filter(Boolean);
-        return out.length ? json(out) : new Response(null, { status: 202 });
-      }
-      const out = await one(body);
-      return out ? json(out) : new Response(null, { status: 202 });
+      return answerRpc(req, (rq) => dispatch(rq, tools, deps.vault, domain));
     }
 
     if (path === "/locks" && req.method === "GET") {
@@ -218,7 +294,7 @@ export function serveHub(vault: string, opts: { host?: string; port?: number } =
   if (!cfg) throw new Error("no hub secret on this machine: run prevail hub init first");
   const host = opts.host ?? cfg.host;
   if (host === "0.0.0.0" || host === "::") throw new Error("bind the hub to localhost or the Tailscale address, never every interface");
-  const server = Bun.serve({ hostname: host, port: opts.port ?? cfg.port, fetch: hubHandler({ vault, secret: cfg.secret, locks: new LockStore() }) });
+  const server = Bun.serve({ hostname: host, port: opts.port ?? cfg.port, fetch: hubHandler({ vault, secret: cfg.secret, locks: new LockStore(), agents: () => readHubConfig()?.agents ?? {} }) });
   return { url: `http://${host}:${server.port}`, stop: () => server.stop(true) };
 }
 
@@ -317,6 +393,29 @@ export async function hubCommand(args: string[], vault: string): Promise<number>
       process.stdout.write(`${domainToken(cfg.secret, d)}\n`);
       return 0;
     }
+    if (sub === "agent") {
+      const [, what, name = ""] = a.pos;
+      if (what === "add") {
+        const c = setAgent(name, !a.has("read-only"));
+        console.error(`${name}: ${c.agents![name]!.write ? "reads and writes" : "reads only"}, http://${c.host}:${c.port}/agents/${name}. Its key:`);
+        process.stdout.write(`${agentToken(c.secret, name, c.agents![name]!)}\n`);
+        return 0;
+      }
+      if (what === "remove") { setAgent(name, null); console.log(`${name} removed; its key no longer works`); return 0; }
+      if (what === "list") {
+        for (const [n, g] of Object.entries(readHubConfig()?.agents ?? {})) console.log(`${n.padEnd(20)} ${g.write ? "read and write" : "read only"}  since ${g.added.slice(0, 10)}`);
+        return 0;
+      }
+      console.error("usage: glyph-bot hub agent add <name> [--read-only] | remove <name> | list");
+      return 1;
+    }
+    if (sub === "log") {
+      const { readAccess } = await import("./vault-files.ts");
+      const rows = readAccess(vault, { agent: a.get("agent"), writes: a.has("writes"), last: Number(a.get("last")) || 50 });
+      if (a.json) console.log(JSON.stringify(rows, null, 2));
+      else for (const l of rows) console.log([new Date(l.ts).toLocaleString("sv-SE"), l.agent.padEnd(14), l.access.padEnd(5), l.tool.padEnd(14), l.path ?? l.domain ?? "", l.query ? `"${l.query}"` : "", l.ok ? "" : `REFUSED: ${l.error}`].filter(Boolean).join("  "));
+      return 0;
+    }
     if (sub === "client") {
       // The token comes on stdin so it never sits in shell history.
       const url = a.get("url") ?? "";
@@ -340,6 +439,6 @@ export async function hubCommand(args: string[], vault: string): Promise<number>
     console.error((e as Error).message);
     return 1;
   }
-  console.error("usage: prevail hub init [--host H] [--port P] | serve | token <domain> | client --url U | status | locks");
+  console.error("usage: prevail hub init [--host H] [--port P] | serve | token <domain> | agent add|remove|list | log [--agent A] [--writes] [--last N] | client --url U | status | locks");
   return 1;
 }
