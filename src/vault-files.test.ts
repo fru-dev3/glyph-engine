@@ -131,3 +131,78 @@ test("every call is logged with who and which file, refused ones too, never the 
   expect(JSON.stringify(readAccess(V, { last: 1000 }))).not.toContain("do not log this body");
   expect(readAccess(V, { agent: "reader", last: 1000 }).every((l) => l.agent === "reader")).toBe(true);
 });
+
+// ── Glyph Jot on the phone ──
+
+const PHONE: HubAgent = { id: "3", write: true, added: "", app: "jot" };
+agents.phone = PHONE;
+agents.viewer = { ...PHONE, id: "4", write: false };
+const jot = (method: string, path: string, body?: string | Uint8Array, o: { who?: string; key?: string; size?: number; auth?: string } = {}) => {
+  const who = o.who ?? "phone";
+  const headers: Record<string, string> = { authorization: o.auth ?? `Bearer ${o.key ?? agentToken(S, who, agents[who]!)}` };
+  if (body !== undefined) headers["content-length"] = String(o.size ?? Buffer.byteLength(body));
+  return handle(new Request(`http://hub/agents/${who}/${path}`, { method, headers, body: body as string }));
+};
+const NOTES = join(V, "data/tags/notes/source/jot");
+const at = (time: string) => `2026-03-04 ${time}`;
+
+test("a jot is a note, a copy per domain and one task line, and sending it again changes nothing", async () => {
+  mkdirSync(join(V, "data/tags/notes"), { recursive: true });
+  const memo = (b: unknown) => jot("PUT", `memo/${encodeURIComponent(at("08-00-00"))}`, JSON.stringify(b));
+  const one = { tags: ["Task", "Real  Estate"], domains: ["orchard", "nowhere"], kind: "voice", text: " Prune the trees\nsoon ", device: "iPhone 15 Pro", place: 'The "Barn"', lat: 1.5, lon: -2 };
+  expect((await memo(one)).status).toBe(204);
+  const head = '---\ndate: 2026-03-04T08:00:00\ntags: ["Task", "Real Estate"]\nkind: voice\ndevice: iPhone 15 Pro\nplace: "The \\"Barn\\""\nlat: 1.500000\nlon: -2.000000\nsource: jot\n';
+  const copy = join(V, "data/tags/orchard/source/jot", `${at("08-00-00")}.md`);
+  expect(readFileSync(join(NOTES, `${at("08-00-00")}.md`), "utf8")).toBe(`${head}---\n\nPrune the trees\nsoon\n`);
+  expect(readFileSync(copy, "utf8")).toBe(`${head}original: notes/source/jot/${at("08-00-00")}.md\n---\n\nPrune the trees\nsoon\n`);
+  expect((await memo(one)).status).toBe(204);
+  expect(readFileSync(join(V, "data/tags/orchard/memory/tasks.md"), "utf8")).toBe(`# Tasks\n- [ ] Prune the trees +2026-03-04 [src jot ${at("08-00-00")}]\n`);
+  expect(readFileSync(join(V, "data/tags/real-estate/entity.md"), "utf8")).toContain('name: "Real Estate"\nkind: tag\n');
+  // Untagged and edited: the copy goes, the device it was made on stays, the old words are kept.
+  expect((await memo({ tags: [], domains: [], kind: "voice", text: "Edited" })).status).toBe(204);
+  expect(existsSync(copy)).toBe(false);
+  expect(readFileSync(join(NOTES, `${at("08-00-00")}.md`), "utf8")).toContain("device: iPhone 15 Pro\nsource: jot\n---\n\nEdited\n");
+  const day = readdirSync(join(V, "build/_archive/vault-mcp"))[0]!;
+  expect(readdirSync(join(V, "build/_archive/vault-mcp", day, "data/tags/orchard/source/jot")).length).toBe(1);
+});
+
+test("a recording arrives whole or not at all, once, and is served back", async () => {
+  const name = `memos/${encodeURIComponent(at("09-00-00"))}.m4a`;
+  const audio = Buffer.concat([Buffer.from([0, 0, 0, 12]), Buffer.from("ftypM4A "), Buffer.alloc(100_000, 7)]);
+  const dir = join(V, "data/apps/jot/audio");
+  expect((await jot("PUT", name, audio.subarray(0, 50_000), { size: audio.length })).status).toBe(400);
+  expect((await jot("PUT", name, "words, not sound")).status).toBe(400);
+  expect((await jot("PUT", name, "x", { size: 201 * 1024 * 1024 })).status).toBe(413);
+  expect(readdirSync(dir)).toEqual([]);
+  expect((await jot("PUT", name, audio)).status).toBe(204);
+  expect((await jot("PUT", name, Buffer.concat([audio, audio]))).status).toBe(204);
+  expect(readdirSync(dir)).toEqual([`${at("09-00-00")}.m4a`]);
+  expect(Buffer.from(await (await jot("GET", name)).arrayBuffer()).equals(audio)).toBe(true);
+  const list = (await (await jot("GET", "memos")).json()) as { memos: { stem: string; files: { size: number }[] }[] };
+  expect(list.memos.find((m) => m.stem === at("09-00-00"))!.files[0]!.size).toBe(audio.length);
+});
+
+test("a phone key opens Jot's routes only, and those routes stay in their folders", async () => {
+  expect((await jot("GET", "health", undefined, { key: agentToken(S, "bot", agents.bot!) })).status).toBe(401);
+  const none = await jot("GET", "health", undefined, { auth: "" });
+  expect([none.status, none.headers.get("www-authenticate")]).toEqual([401, 'Basic realm="glyph"']);
+  expect((await jot("GET", "health", undefined, { auth: `Basic ${btoa(`glyph:${agentToken(S, "phone", PHONE)}`)}` })).status).toBe(200);
+  expect((await post("phone", agentToken(S, "phone", PHONE), { jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(404);
+  expect((await jot("GET", "health", undefined, { who: "bot" })).status).toBe(404);
+  expect((await jot("PUT", `memo/${encodeURIComponent(at("10-00-00"))}`, "{}", { who: "viewer" })).status).toBe(403);
+  for (const p of ["memo/..%2F..%2Fx", "memos/..%2F..%2Fmemory%2Fmemory.md", "filing/..%2Fx.json", "memos/x.m4a"]) {
+    expect((await jot("PUT", p, "{}")).status).toBeGreaterThanOrEqual(400);
+    expect((await jot("GET", p)).status).toBeGreaterThanOrEqual(400);
+  }
+  symlinkSync(join(ROOT, "outside.md"), join(NOTES, `${at("11-00-00")}.md`));
+  expect((await jot("GET", `memos/${encodeURIComponent(at("11-00-00"))}.md`)).status).toBe(404);
+  expect((await jot("PUT", `memo/${encodeURIComponent(at("11-00-00"))}`, '{"text":"x"}')).status).toBe(500);
+  expect(readFileSync(join(ROOT, "outside.md"), "utf8")).toBe("outside");
+});
+
+test("phone calls are logged by memo, never by what was said", async () => {
+  await jot("PUT", `memo/${encodeURIComponent(at("12-00-00"))}`, '{"text":"a private thought"}');
+  const last = readAccess(V, { agent: "phone", last: 1 })[0]!;
+  expect([last.tool, last.access, last.ok, last.path]).toEqual(["jot/memo", "write", true, `data/tags/notes/source/jot/${at("12-00-00")}.md`]);
+  expect(JSON.stringify(readAccess(V, { last: 1000 }))).not.toContain("private thought");
+});

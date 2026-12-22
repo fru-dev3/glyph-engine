@@ -15,7 +15,8 @@
 // A named agent (OpenBot, Codex, Gemini...) uses POST /agents/<name> instead:
 // its own key, the vault file tools (vault-files.ts), the engine's read tools
 // and its plain ledger writes, and one log line per call. Removing the agent
-// ends its key at once.
+// ends its key at once. An agent added with --app jot is Glyph Jot on a phone:
+// it has that app's save and read routes under /agents/<name>/ and no tools.
 //
 // Every tool call runs through the same dispatcher, act gate, egress guard
 // and approval queue as stdio; nothing here widens what a call may do.
@@ -32,10 +33,12 @@ import { realHerdr } from "./spaces.ts";
 
 export const DEFAULT_PORT = 7421;
 const MAX_BODY = 1_000_000;
+/** A recording from a phone (its own limit is in vault-files.ts), and a little room to say no properly. */
+const MAX_UPLOAD = 210 * 1024 * 1024;
 const DEFAULT_TTL_MS = 10 * 60_000;
 
 /** `id` is random and part of the key, so an agent added again gets a new one. */
-export interface HubAgent { id: string; write: boolean; added: string }
+export interface HubAgent { id: string; write: boolean; added: string; app?: "jot" }
 export interface HubConfig { secret: string; host: string; port: number; agents?: Record<string, HubAgent> }
 
 export const hubConfigPath = () => join(configDir(), "hub.json");
@@ -71,7 +74,7 @@ export function agentToken(secret: string, name: string, agent: HubAgent): strin
 }
 
 /** Add an agent, or change what an existing one may do (its key stays). Null write removes it. */
-export function setAgent(name: string, write: boolean | null): HubConfig {
+export function setAgent(name: string, write: boolean | null, app?: "jot"): HubConfig {
   if (!AGENT_NAME.test(name)) throw new Error("agent names are lower case letters, digits and dashes");
   const c = readHubConfig();
   if (!c) throw new Error("no hub secret on this machine: run glyph-bot hub init first");
@@ -81,7 +84,7 @@ export function setAgent(name: string, write: boolean | null): HubConfig {
     delete agents[name];
   } else {
     const cur = Object.hasOwn(agents, name) ? agents[name]! : { id: randomBytes(12).toString("hex"), added: new Date().toISOString() };
-    agents[name] = { ...cur, write };
+    agents[name] = { id: cur.id, added: cur.added, write, ...(app ? { app } : {}) };
   }
   const next = { ...c, agents };
   writeSecretFile(hubConfigPath(), `${JSON.stringify(next, null, 2)}\n`);
@@ -94,7 +97,12 @@ function sameToken(a: string, b: string): boolean {
   return x.length === y.length && timingSafeEqual(x, y);
 }
 
-const bearer = (req: Request) => /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "")?.[1] ?? "";
+/** The key as a Bearer token, or as the password of http://glyph:<key>@host, which phone apps are given as one address. */
+function bearer(req: Request): string {
+  const [, kind, value] = /^(Bearer|Basic)\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "") ?? [];
+  if (!value) return "";
+  return kind!.toLowerCase() === "bearer" ? value : Buffer.from(value, "base64").toString("utf8").split(":").slice(1).join(":");
+}
 
 /** The domain a request's token speaks for, checked against the asked one (General may speak for any). */
 export function authorize(secret: string, token: string, domain: string): boolean {
@@ -226,6 +234,27 @@ async function agentDispatch(vault: string, name: string, agent: HubAgent): Prom
   };
 }
 
+/** One request from an app's phone client (vault-files.ts), logged like a tool call. */
+async function appRequest(vault: string, name: string, agent: HubAgent, rest: string, req: Request): Promise<Response> {
+  const f = await import("./vault-files.ts");
+  const started = Date.now();
+  let path = "";
+  try { path = decodeURIComponent(rest).slice(0, 300); } catch { /* refused below */ }
+  const write = req.method !== "GET";
+  const line = { ts: started, agent: name, tool: `${agent.app}/${path.split("/")[0]}`.slice(0, 80), access: write ? "write" as const : "read" as const, path: f.jotTarget(vault, path) };
+  let r: Response;
+  let error: string | undefined;
+  try {
+    if (write && !agent.write) throw new f.Refused(403, `${name} may only read`);
+    r = await f.jotRoute(vault, path, req);
+  } catch (e) {
+    error = (e as Error).message;
+    r = json({ error }, e instanceof f.Refused ? e.status : 500);
+  }
+  f.logAccess(vault, { ...line, ok: r.ok, error, ms: Date.now() - started });
+  return r;
+}
+
 /** The whole request handler, separate from Bun.serve so tests call it directly. */
 export function hubHandler(deps: HubDeps): (req: Request) => Promise<Response> {
   return async (req) => {
@@ -236,12 +265,17 @@ export function hubHandler(deps: HubDeps): (req: Request) => Promise<Response> {
     if (path === "/health" && req.method === "GET") return json({ ok: true });
     const token = bearer(req);
 
-    const am = /^\/agents\/([a-z0-9][a-z0-9-]{0,39})$/.exec(path);
+    const am = /^\/agents\/([a-z0-9][a-z0-9-]{0,39})(?:\/(.+))?$/.exec(path);
     if (am) {
       const name = am[1]!;
       const agents = deps.agents?.() ?? {};
       const agent = Object.hasOwn(agents, name) ? agents[name] : undefined;
-      if (!token || !agent || !sameToken(token, agentToken(deps.secret, name, agent))) return json({ error: "unauthorized" }, 401);
+      if (!token || !agent || !sameToken(token, agentToken(deps.secret, name, agent))) {
+        // The challenge makes URLSession answer with the key inside the app's address.
+        return new Response('{"error":"unauthorized"}', { status: 401, headers: { "content-type": "application/json", "www-authenticate": 'Basic realm="glyph"' } });
+      }
+      if (agent.app) return appRequest(deps.vault, name, agent, am[2] ?? "", req);
+      if (am[2]) return json({ error: "not found" }, 404);
       return answerRpc(req, await agentDispatch(deps.vault, name, agent));
     }
 
@@ -294,7 +328,7 @@ export function serveHub(vault: string, opts: { host?: string; port?: number } =
   if (!cfg) throw new Error("no hub secret on this machine: run prevail hub init first");
   const host = opts.host ?? cfg.host;
   if (host === "0.0.0.0" || host === "::") throw new Error("bind the hub to localhost or the Tailscale address, never every interface");
-  const server = Bun.serve({ hostname: host, port: opts.port ?? cfg.port, fetch: hubHandler({ vault, secret: cfg.secret, locks: new LockStore(), agents: () => readHubConfig()?.agents ?? {} }) });
+  const server = Bun.serve({ hostname: host, port: opts.port ?? cfg.port, maxRequestBodySize: MAX_UPLOAD, idleTimeout: 120, fetch: hubHandler({ vault, secret: cfg.secret, locks: new LockStore(), agents: () => readHubConfig()?.agents ?? {} }) });
   return { url: `http://${host}:${server.port}`, stop: () => server.stop(true) };
 }
 
@@ -396,17 +430,19 @@ export async function hubCommand(args: string[], vault: string): Promise<number>
     if (sub === "agent") {
       const [, what, name = ""] = a.pos;
       if (what === "add") {
-        const c = setAgent(name, !a.has("read-only"));
+        const app = a.get("app");
+        if (app !== undefined && app !== "jot") throw new Error("--app takes jot");
+        const c = setAgent(name, !a.has("read-only"), app);
         console.error(`${name}: ${c.agents![name]!.write ? "reads and writes" : "reads only"}, http://${c.host}:${c.port}/agents/${name}. Its key:`);
         process.stdout.write(`${agentToken(c.secret, name, c.agents![name]!)}\n`);
         return 0;
       }
       if (what === "remove") { setAgent(name, null); console.log(`${name} removed; its key no longer works`); return 0; }
       if (what === "list") {
-        for (const [n, g] of Object.entries(readHubConfig()?.agents ?? {})) console.log(`${n.padEnd(20)} ${g.write ? "read and write" : "read only"}  since ${g.added.slice(0, 10)}`);
+        for (const [n, g] of Object.entries(readHubConfig()?.agents ?? {})) console.log(`${n.padEnd(20)} ${g.write ? "read and write" : "read only"}${g.app ? `, ${g.app} routes only` : ""}  since ${g.added.slice(0, 10)}`);
         return 0;
       }
-      console.error("usage: glyph-bot hub agent add <name> [--read-only] | remove <name> | list");
+      console.error("usage: glyph-bot hub agent add <name> [--read-only] [--app jot] | remove <name> | list");
       return 1;
     }
     if (sub === "log") {
